@@ -12,6 +12,7 @@ await build({
   legalComments: 'none',
 });
 await copyFile('index.html', 'dist/index.html');
+await copyFile('src/theme-boot.js', 'dist/assets/theme.js');
 await build({
   stdin: { contents: [
     "export * from './src/core/task-config';", "export * from './src/core/api-url';",

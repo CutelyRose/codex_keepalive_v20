@@ -1,5 +1,5 @@
 import type { AuthResult } from '../core/types';
-import { apiEndpoint, apiHost, DEFAULT_API_BASE_URL } from '../core/api-url';
+import { apiEndpoint, apiHost, DEFAULT_API_BASE_URL, redirectTarget } from '../core/api-url';
 
 interface ModelRecord {
   id?: unknown;
@@ -29,6 +29,7 @@ export class AnyRouterGateway {
           Accept: 'application/json',
         },
         cache: 'no-store',
+        signal: AbortSignal.timeout(30_000),
       });
       if (!response.ok) {
         return { ok: false, models: [], error: `${host} · ${await errorMessage(response)}` };
@@ -79,5 +80,6 @@ async function errorMessage(response: Response): Promise<string> {
     // Ignore unreadable error bodies.
   }
   const compact = detail.replace(/\s+/g, ' ').slice(0, 320);
-  return `HTTP ${response.status}${compact ? ` · ${compact}` : ''}`;
+  const target = redirectTarget(response);
+  return `HTTP ${response.status}${target ? `（重定向到 ${target}，请直接填写最终地址）` : ''}${compact ? ` · ${compact}` : ''}`;
 }

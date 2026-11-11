@@ -18,6 +18,16 @@ const TASK_SAVE_MS = 1000;
 function problem(status, message) { return Object.assign(new Error(message), { status }); }
 function digest(value) { return createHash('sha256').update(value).digest(); }
 
+/**
+ * The server holds API keys and sends them in `Authorization` and `x-api-key`. A followed
+ * redirect would hand them to whatever host the upstream names, so 3xx responses are
+ * reported to the caller instead of being followed.
+ */
+function noRedirectFetch(url, init) { return fetch(url, { ...init, redirect: 'manual' }); }
+
+/** Notification text is plain lines; control and bidi characters could forge extra ones. */
+function plainText(value) { return String(value).replace(/[\p{Cc}\p{Cf}]+/gu, ' '); }
+
 function textField(value, name, max) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) {
     throw problem(400, `${name} 必须为 1–${max} 字符`);
@@ -76,7 +86,8 @@ function safeError(error, ...secrets) {
   return message.replace(/sk-[A-Za-z0-9._-]+/g, '[redacted]')
     .replace(/https:\/\/push\.showdoc\.com\.cn\/server\/api\/push\/[A-Za-z0-9_-]+/g, '[redacted]')
     .replace(/\b(?:SCT[A-Za-z0-9_-]+|sctp\d+t[A-Za-z0-9_-]+)/g, '[redacted]')
-    .replace(/\b\d{6,}:[A-Za-z0-9_-]+/g, '[redacted]').slice(0, 500);
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]+/g, '[redacted]')
+    .replace(/[\p{Cc}\p{Cf}]+/gu, ' ').slice(0, 500);
 }
 
 function notificationView(record) {
@@ -118,6 +129,7 @@ function send(response, status, body, headers = {}) {
   } else body = payload;
   // Caches must not hand a gzipped body to a client that cannot read it.
   if (payload) headers.Vary = 'Accept-Encoding';
+  headers['X-Content-Type-Options'] = 'nosniff';
   if (body) headers['Content-Length'] = body.length;
   response.writeHead(status, headers);
   response.end(response.req.method === 'HEAD' ? undefined : body);
@@ -139,6 +151,12 @@ export async function startServer({
   if (!['127.0.0.1', '::1', 'localhost'].includes(host) && (!origin || !password)) {
     throw new Error('远程监听必须配置 ANYROUTER_ORIGIN 和 ANYROUTER_PASSWORD');
   }
+  if (origin.startsWith('http:')) {
+    console.warn('警告：站点使用 HTTP，管理密码与 API Key 会以明文传输；对外提供服务时请通过反向代理启用 HTTPS。');
+  }
+  if (password && password.length < 12) {
+    console.warn('警告：管理密码少于 12 个字符，容易被暴力猜测，建议改用更长的随机密码。');
+  }
   const passwordDigest = digest(password);
   const sessions = new Map(), loginFailures = new Map();
   process.umask(0o077);
@@ -158,7 +176,7 @@ export async function startServer({
   const taskDelete = db.prepare('DELETE FROM tasks WHERE id=?');
   const savedTasks = new Map(db.prepare('SELECT id,payload FROM tasks').all().map(row => [row.id, row.payload]));
   const deliveries = new Map();
-  const gateway = new AnyRouterGateway();
+  const gateway = new AnyRouterGateway({ fetchImpl: noRedirectFetch });
   let closing = false, timer, saveTimer, engine;
 
   function findKey(id) {
@@ -237,10 +255,12 @@ export async function startServer({
     record.attempts += 1;
     saveNotice(record);
     const payload = record.payload;
+    const name = plainText(payload.taskName);
+    const tail = plainText(payload.keyTail);
     try {
       const text = [
-        `任务已接入：${payload.taskName}`, `${payload.channel.toUpperCase()} · ${payload.model}`,
-        `Key 尾号：${payload.keyTail}`, `尝试：${payload.attempts} 次`,
+        `任务已接入：${name}`, `${payload.channel.toUpperCase()} · ${payload.model}`,
+        `Key 尾号：${tail}`, `尝试：${payload.attempts} 次`,
         `耗时：${Math.round(payload.elapsedMs / 1000)} 秒`,
       ].join('\n');
       const showdoc = Boolean(payload.showdocUrl), serverchan = Boolean(payload.sendKey);
@@ -250,9 +270,9 @@ export async function startServer({
         : `${telegramBaseUrl}/bot${payload.botToken}/sendMessage`;
       const response = await fetch(endpoint, {
         method: 'POST', headers: { 'Content-Type': showdoc ? 'application/x-www-form-urlencoded;charset=UTF-8' : 'application/json' },
-        body: showdoc ? new URLSearchParams({ title: `任务已接入：${payload.taskName}`, content: text }).toString()
-          : JSON.stringify(serverchan ? { title: [...`任务已接入：${payload.taskName}`].slice(0, 32).join(''),
-            desp: text.split('\n').join('\n\n'), tags: payload.tags } : { chat_id: payload.chatId, text }), redirect: 'error',
+        body: showdoc ? new URLSearchParams({ title: `任务已接入：${name}`, content: text }).toString()
+          : JSON.stringify(serverchan ? { title: [...`任务已接入：${name}`].slice(0, 32).join(''),
+            desp: text.split('\n').join('\n\n'), tags: payload.tags ? plainText(payload.tags) : payload.tags } : { chat_id: payload.chatId, text }), redirect: 'error',
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
       });
       let result;
@@ -437,13 +457,15 @@ export async function startServer({
     catch (error) { if (error.code === 'ENOENT') throw problem(404, '页面尚未构建，请运行 npm run build'); throw error; }
     send(response, 200, content, {
       'Content-Type': file.endsWith('.js') ? 'text/javascript; charset=utf-8' : file.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/html; charset=utf-8',
-      'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+      'Cache-Control': 'no-cache',
+      'Referrer-Policy': 'same-origin',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
     });
   }
 
   engine = new ServerTaskEngine({
     now,
+    fetchImpl: noRedirectFetch,
     getKey: id => { const row = keyById.get(id); return row && JSON.parse(row.payload).value; },
     notificationClient: {
       async enqueue(payload) { const record = enqueue(notificationPayload(payload)); void tick(); return notificationView(record); },

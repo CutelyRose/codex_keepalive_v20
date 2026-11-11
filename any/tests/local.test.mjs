@@ -263,9 +263,13 @@ test('local server hosts both schedulers and durable notification delivery', asy
     keyTail: '0001', attempts: 2, elapsedMs: 1500, acceptedAt: clock, chatId: '-1001', botToken: '123456:local_test' };
   const home = await fetch(app.url);
   assert.equal(home.status, 200);
-  assert.equal(home.headers.get('content-encoding'), 'gzip');
   assert.match(await home.text(), /<!doctype html>/i);
   assert.match(home.headers.get('content-security-policy'), /connect-src 'self' https: http:/);
+  assert.equal(home.headers.get('content-security-policy').includes("script-src 'self' 'unsafe-inline'"), false,
+    'the console still needs unsafe-inline for scripts');
+  assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(home.headers.get('referrer-policy'), 'same-origin');
+  assert.equal((await fetch(app.url + '/assets/theme.js')).status, 200);
   assert.deepEqual(await (await fetch(app.url + '/api/health')).json(), { ok: true });
   for (const path of ['/api/proxy', '/api/keepalive/task', '/api/scheduled-keepalive/task']) {
     assert.equal((await post(path, {})).status, 404);
@@ -282,6 +286,14 @@ test('local server hosts both schedulers and durable notification delivery', asy
   clock += 1000; await app.tick();
   assert.equal((await receipt(first.id)).status, 'sent');
   assert.equal(messages.filter(message => message.chat_id === '-1001').length, 2);
+  // Notification text is plain lines: a task name cannot forge extra ones.
+  const forged = await (await post('/api/notifications', { ...payload, taskId: 'forged-name', taskName: 'a\nb：9999' })).json();
+  await app.tick();
+  const delivered = await until(async () => {
+    const record = await receipt(forged.id);
+    return record.status === 'sent' ? messages.find(message => message.chat_id === '-1001' && message.text.includes('a b：9999')) : undefined;
+  }, 'notification text was not sanitized');
+  assert.equal(delivered.text.includes('a\nb'), false);
   const failed = await (await post('/api/notifications', { ...payload, taskId: 'bad-chat', chatId: '-1002' })).json();
   const dead = await until(async () => { const value = await receipt(failed.id); return value.status === 'dead' && value; }, 'permanent Telegram error did not stop');
   assert.equal(dead.error.includes(payload.botToken), false);
@@ -711,6 +723,54 @@ test('ShowDoc delivers from both schedulers, restores retries and protects push 
   try {
     assert.ok(db.prepare('SELECT payload FROM notifications').all().every(row => !row.payload.includes('showdoc-test-only')));
   } finally { db.close(); }
+});
+
+test('remote deployments are warned about plaintext HTTP and short passwords', async t => {
+  const warnings = [];
+  t.mock.method(console, 'warn', message => warnings.push(String(message)));
+  const app = await startServer({ host: '0.0.0.0', port: 0, origin: 'http://127.0.0.1:8787', password: 'short',
+    dbPath: join(directory, 'warnings', 'notifications.sqlite') });
+  t.after(() => app.close());
+  assert.equal(warnings.length, 2, `expected two warnings, got ${JSON.stringify(warnings)}`);
+  assert.match(warnings[0], /HTTPS/);
+  assert.match(warnings[1], /12/);
+});
+
+test('upstream redirects are reported, never followed with the API key', async t => {
+  const reached = [];
+  const target = createServer((req, res) => { reached.push(req.url); res.end('{}'); });
+  await new Promise(done => target.listen(0, '127.0.0.1', done));
+  const redirector = createServer((req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${target.address().port}/v1/responses` });
+    res.end();
+  });
+  await new Promise(done => redirector.listen(0, '127.0.0.1', done));
+  const baseUrl = `http://127.0.0.1:${redirector.address().port}`;
+  const app = await startServer({ port: 0, dbPath: join(directory, 'redirect', 'notifications.sqlite') });
+  t.after(async () => {
+    await app.close();
+    for (const server of [redirector, target]) {
+      server.closeAllConnections();
+      await new Promise(done => server.close(done));
+    }
+  });
+  const call = async (path, method = 'GET', body) => {
+    const response = await fetch(`${app.url}/api/${path}`, { method,
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+    return { status: response.status, value: await response.json() };
+  };
+  await saveKey(app, { id: 'redirect-key', alias: 'Redirect', value: 'sk-redirect-test-only', baseUrl });
+  const auth = await call('models', 'POST', { keyId: 'redirect-key' });
+  assert.equal(auth.value.ok, false);
+  assert.match(auth.value.error, /重定向到 127\.0\.0\.1:\d+/, 'model authentication followed the redirect silently');
+  const created = await call('tasks', 'POST', { config: { name: 'Redirect task', channel: 'claude', keyId: 'redirect-key', baseUrl,
+    model: 'claude-redirect', prompt: 'Reply OK', maxAttempts: 3, concurrency: 1, intervalSeconds: .5, timeoutSeconds: 30,
+    keepalive: false, keepaliveMinSeconds: 60, keepaliveMaxSeconds: 90, telegramChatId: '', telegramBotToken: '', oneMillion: false } });
+  assert.equal(created.status, 201);
+  const failed = await until(async () => (await call('tasks')).value
+    .find(task => task.id === created.value.id && task.stopReason === 'permanent-error'), 'redirect was not reported as a failure');
+  assert.match(failed.lastError, /重定向到 127\.0\.0\.1:\d+/);
+  assert.deepEqual(reached, [], 'the API key was forwarded to the redirect target');
 });
 
 test('login protects shared server keys, migration is resumable and key data survives restart', async t => {

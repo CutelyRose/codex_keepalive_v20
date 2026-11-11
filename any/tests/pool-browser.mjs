@@ -60,6 +60,8 @@ try {
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1050, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url: fixture.url + '/#create' });
   await until(() => evaluate("Boolean(document.querySelector('[name=taskKind]'))"), 'task form did not load');
+  assert.ok(['light', 'dark'].includes(await evaluate('document.documentElement.dataset.theme')),
+    'theme boot script did not run (CSP must allow /assets/theme.js)');
   assert.equal(await evaluate("Boolean(document.querySelector('[name=sessionId]'))"), true, 'single task form has no session field');
   await evaluate("document.querySelector('[name=taskKind]').value='pool'; document.querySelector('[name=taskKind]').dispatchEvent(new Event('change',{bubbles:true})); true");
   assert.equal(await evaluate("document.querySelectorAll('[name=poolKeyIds]').length"), 12);

@@ -54,6 +54,21 @@ export function apiHost(baseUrl: string): string {
   return new URL(normalizeApiBaseUrl(baseUrl)).host;
 }
 
+/**
+ * Host a 3xx response points at. Redirects are reported rather than followed: a followed
+ * redirect keeps `x-api-key` and the session headers, so the key would reach another host.
+ */
+export function redirectTarget(response: Response): string | undefined {
+  if (response.redirected || response.status < 300 || response.status >= 400) return undefined;
+  const location = response.headers.get('location');
+  if (!location) return undefined;
+  try {
+    return new URL(location, response.url).host;
+  } catch {
+    return undefined;
+  }
+}
+
 function decodeSegment(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   try {

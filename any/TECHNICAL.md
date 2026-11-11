@@ -44,6 +44,8 @@ AppStore 合并两端任务。ID 与 scheduler 标识执行者，操作路由到
 
 服务端以 `node --use-env-proxy` 启动，鉴权、模型请求和通知投递统一读取 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY，代理通过 CONNECT 隧道转发；Windows 系统代理设置需要写成环境变量。模型请求保留连接取消及首事件超时控制。
 
+服务端不跟随上游重定向：出站请求统一以 `redirect: 'manual'` 发出（`server.mjs` 的 `noRedirectFetch`），3xx 直接按失败上报并在错误里给出目标地址。跟随重定向时只会剥离 `Authorization`，`x-api-key` 和会话头会随请求转发到目标域名，密钥因此不能跟随重定向。浏览器端遵守 CORS，由浏览器按同一规则处理。
+
 GPT 头部与请求体见 `codex-contract.ts`，Claude 请求及 26 个工具定义见 `claude-contract.ts` 与 `contracts/claude-code-2.1.231-tools.json`。工具定义仅作为协议数据发送，不在本机执行。
 
 每个任务保持一个 sessionId：GPT 用于 `Session-Id`、`Thread-Id`、`X-Client-Request-Id`、client_metadata、installation_id 和 prompt_cache_key，Claude 用于 `x-claude-code-session-id` 和 metadata.user_id（device_id 由它派生）。暂停、继续、保活、服务重启均保留会话。普通任务可在 `config.sessionId` 指定 UUID（如 `codex resume` 后面的 ID，大小写不限，保存为小写）；指定的会话随配置保存，重新开始沿用，双端创建时两个任务共用。未指定时随机生成，重新开始换新会话。只发送会话 ID，不发送原会话的历史消息。
@@ -93,7 +95,9 @@ Node 单线程处理流事件，首个成功事件确认唯一胜者并同步取
 
 ## 登录与 Key 接口
 
-服务默认监听 127.0.0.1。远程部署显式配置监听地址、站点 Origin 和管理密码，校验 Host / Origin。页面和资源公开，业务 API 要求登录；本机未配置密码时可直接访问。管理密码使用恒定时间摘要比较，同一来源在一分钟内连续失败 5 次后返回 429。
+服务默认监听 127.0.0.1。远程部署显式配置监听地址、站点 Origin 和管理密码，校验 Host / Origin。页面和资源公开，业务 API 要求登录；本机未配置密码时可直接访问。管理密码使用恒定时间摘要比较，同一来源在一分钟内连续失败 5 次后返回 429。站点为明文 HTTP 或密码短于 12 位时启动打印警告。
+
+页面 CSP 只允许本站脚本（主题脚本独立为 `/assets/theme.js`，不再使用 inline script），样式仍允许行内 `style`；静态与 JSON 响应统一带 `X-Content-Type-Options: nosniff`，页面另带 `Referrer-Policy: same-origin`。通知标题与正文里的控制字符会被替换为空格，任务名无法伪造额外行。
 
 登录后颁发随机 Cookie，包含 HttpOnly、SameSite=Strict、Path=/ 和 7 天有效期；配置 HTTPS Origin 时增加 Secure。服务端内存只保存令牌摘要与过期时间，退出会撤销对应会话，服务重启后需要重新登录。不再支持 HTTP Basic。服务端任务在进程内直接写入通知队列，通知接口没有免登录入口。
 

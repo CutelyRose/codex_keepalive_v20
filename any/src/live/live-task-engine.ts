@@ -27,7 +27,7 @@ import {
   type BuiltRequest,
 } from './request-builders';
 import { parseSseJson, readSseStream, type SseEvent } from './sse-parser';
-import { apiHost } from '../core/api-url';
+import { apiHost, redirectTarget } from '../core/api-url';
 
 type TimerHandle = ReturnType<typeof globalThis.setTimeout>;
 
@@ -875,7 +875,8 @@ async function responseError(response: Response): Promise<string> {
     // Keep the status-only message when an error body cannot be read.
   }
   const compact = detail.replace(/\s+/g, ' ').slice(0, 500);
-  return `HTTP ${response.status}${compact ? ` · ${compact}` : ''}`;
+  const target = redirectTarget(response);
+  return `HTTP ${response.status}${target ? `（重定向到 ${target}，请直接填写最终地址）` : ''}${compact ? ` · ${compact}` : ''}`;
 }
 
 function findErrorCode(value: unknown, depth = 0): string | undefined {

@@ -102,6 +102,15 @@ docker compose start
 
 浏览器 localStorage 随浏览器和站点地址区分，首次访问服务器站点需要重新配置浏览器任务。
 
+## 6. 安全边界
+
+- 管理密码是唯一入口：登录后可以看到全部 Key 原文，也可以让服务器向任意地址发请求。请使用长随机密码；远程监听时空密码会被拒绝启动，密码短于 12 位或站点使用明文 HTTP 时启动日志会给出警告。
+- 用 HTTP 访问时，管理密码、API Key 和通知凭据都以明文经过网络。对外提供服务请通过 1Panel 反向代理启用 HTTPS，并把 `ANYROUTER_ORIGIN` 改成 `https://` 地址，登录 Cookie 会随之带上 `Secure`。
+- 服务端不跟随上游 3xx 重定向。被跟随的重定向会把 `x-api-key` 和会话头转发到别的域名，因此任务遇到重定向会直接报错，并提示直接填写最终地址。
+- 静态页面只允许加载本站脚本（CSP 无 inline script），所有响应带 `X-Content-Type-Options: nosniff`；跨站请求由 Host / Origin / Sec-Fetch-Site 校验和 `SameSite=Strict` Cookie 拦截。
+- 数据卷里的 `notifications.sqlite` 保存 Key 原文与通知凭据，请按密钥文件保存和备份，权限按第 5 节设置。
+- 只运行一个副本、只有一个管理员：Key 原文只在登录后的界面显示，任务记录本身只保存 Key ID。
+
 ## 镜像发布与配置
 
 推送 `main` 或手动运行 [Docker 工作流](https://github.com/CutelyRose/codex_keepalive_v20/actions/workflows/docker.yml) 会执行类型检查和集成测试，构建并推送 amd64 / arm64 镜像。工作流实际启动 amd64 容器，检查认证、非 root 用户及 SQLite 重启恢复，全部通过后才更新 `latest`。
