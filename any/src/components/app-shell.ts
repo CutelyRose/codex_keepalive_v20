@@ -29,8 +29,6 @@ import {
   formatTime,
   isAcceptedStatus,
   isTaskActive,
-  keyTail,
-  maskKey,
   modelsForChannel,
 } from '../core/utils';
 
@@ -487,7 +485,7 @@ export class AppShell extends HTMLElement {
         : { label: '鉴权失败', tone: 'red' };
     return `
       <article class="key-row" data-key-id="${key.id}">
-        <div class="key-identity"><span class="key-avatar" aria-hidden="true">${escapeHtml(key.alias.slice(0, 1).toUpperCase())}</span><div><strong>${escapeHtml(key.alias)}</strong><code>${escapeHtml(maskKey(key.value))}</code></div></div>
+        <div class="key-identity"><span class="key-avatar" aria-hidden="true">${escapeHtml(key.alias.slice(0, 1).toUpperCase())}</span><div><strong>${escapeHtml(key.alias)}</strong><code>${escapeHtml(key.value)}</code></div></div>
         <div class="key-cell"><span class="cell-label">状态</span><ar-status-pill label="${status.label}" tone="${status.tone}" dot></ar-status-pill>${key.error ? `<small class="error-text">${escapeHtml(key.error)}</small>` : ''}</div>
         <div class="key-cell"><span class="cell-label">可用模型</span><strong>${key.models.length}</strong><small>${key.models.length ? `${modelsForChannel(key.models, 'gpt').length} GPT · ${modelsForChannel(key.models, 'claude').length} Claude` : '等待鉴权'}</small></div>
         <div class="key-cell"><span class="cell-label">API 服务</span><strong title="${escapeHtml(key.baseUrl)}">${escapeHtml(key.baseUrl)}</strong><small>${escapeHtml(formatDateTime(key.lastAuthenticatedAt))}</small></div>
@@ -515,11 +513,11 @@ export class AppShell extends HTMLElement {
 
   private poolKeyMarkup(): string {
     return `<fieldset class="pool-key-picker"><legend>池成员 · 已选 ${this.taskDraft.keyIds.length} 个 Key</legend>
-      <label class="field"><span>搜索 Key 别名或尾号</span><input type="search" name="keyQuery" value="${escapeHtml(this.taskDraft.keyQuery)}" aria-describedby="pool-key-error"></label>
+      <label class="field"><span>搜索 Key 别名或密钥</span><input type="search" name="keyQuery" value="${escapeHtml(this.taskDraft.keyQuery)}" aria-describedby="pool-key-error"></label>
       <div class="pool-key-actions"><button type="button" class="text-button" data-action="select-pool-keys">全选可用 Key</button><button type="button" class="text-button" data-action="clear-pool-keys">清空选择</button></div>
       <div class="pool-key-list">${this.store.keys.map(key => {
-        const search = `${key.alias} ${keyTail(key.value)}`.toLowerCase();
-        return `<label class="pool-key-option" data-pool-key-search="${escapeHtml(search)}" ${search.includes(this.taskDraft.keyQuery.toLowerCase().trim()) ? '' : 'hidden'}><input type="checkbox" name="poolKeyIds" value="${escapeHtml(key.id)}" ${this.taskDraft.keyIds.includes(key.id) ? 'checked' : ''} ${key.authStatus === 'ready' ? '' : 'disabled'}><span><strong>${escapeHtml(key.alias)} · ${escapeHtml(keyTail(key.value))}</strong><small>${escapeHtml(key.baseUrl)}${key.authStatus === 'ready' ? '' : ' · 请先通过服务端鉴权'}</small></span></label>`;
+        const search = `${key.alias} ${key.value}`.toLowerCase();
+        return `<label class="pool-key-option" data-pool-key-search="${escapeHtml(search)}" ${search.includes(this.taskDraft.keyQuery.toLowerCase().trim()) ? '' : 'hidden'}><input type="checkbox" name="poolKeyIds" value="${escapeHtml(key.id)}" ${this.taskDraft.keyIds.includes(key.id) ? 'checked' : ''} ${key.authStatus === 'ready' ? '' : 'disabled'}><span><strong>${escapeHtml(key.alias)}</strong><code class="key-value">${escapeHtml(key.value)}</code><small>${escapeHtml(key.baseUrl)}${key.authStatus === 'ready' ? '' : ' · 请先通过服务端鉴权'}</small></span></label>`;
       }).join('')}</div><p id="pool-key-error" class="pool-error" role="alert"></p></fieldset>`;
   }
 
@@ -528,7 +526,7 @@ export class AppShell extends HTMLElement {
     const labels = { racing: '挤入中', keeping: '保活', recovering: '恢复中', standby: '待命', disabled: '不可用', paused: '已停止' };
     return `<section class="drawer-section"><h3>池成员 · 第 ${task.pool.races} 次竞争</h3><p role="status" aria-atomic="true">${escapeHtml(taskStatusMeta(task).description)}</p>
       <p>${task.pool.recoveryDeadline ? '全池重试倒计时' : '下次请求'}：<strong data-countdown-task="${task.id}">—</strong></p>
-      <div class="pool-member-list">${task.pool.members.map(member => `<article class="pool-member"><div><strong>${escapeHtml(member.alias)} · ${escapeHtml(member.keyTail)}</strong><span>${labels[memberStatus(task, member)]}</span></div><small>${escapeHtml(member.baseUrl)} · 请求 ${member.attemptsMade} / 成功 ${member.successes}</small><small>会话 ${escapeHtml(member.sessionId)}</small>${member.lastError ? `<p>${escapeHtml(member.lastError)}</p>` : ''}</article>`).join('')}</div></section>`;
+      <div class="pool-member-list">${task.pool.members.map(member => `<article class="pool-member"><div><strong>${escapeHtml(member.alias)}</strong><span>${labels[memberStatus(task, member)]}</span></div><code class="key-value">${escapeHtml(this.keyById(member.keyId)?.value ?? `尾号 ${member.keyTail}（Key 已删除）`)}</code><small>${escapeHtml(member.baseUrl)} · 请求 ${member.attemptsMade} / 成功 ${member.successes}</small><small>会话 ${escapeHtml(member.sessionId)}</small>${member.lastError ? `<p>${escapeHtml(member.lastError)}</p>` : ''}</article>`).join('')}</div></section>`;
   }
 
   private createMarkup(): string {
@@ -563,7 +561,7 @@ export class AppShell extends HTMLElement {
           <section class="surface form-section" aria-labelledby="model-heading">
             <div class="form-section-head"><span class="step-number">02</span><div><h2 id="model-heading">凭据与模型</h2><p>从鉴权结果中选择 Key 和模型，也可填写自定义模型 ID。</p></div></div>
             <div class="field-grid two-cols">
-              ${pool ? this.poolKeyMarkup() : `<label class="field"><span>Key</span><select name="keyId" required>${this.store.keys.map((item) => `<option value="${item.id}" ${item.id === this.taskDraft.keyId ? 'selected' : ''} ${item.authStatus !== 'ready' ? 'disabled' : ''}>${escapeHtml(item.alias)} · ${escapeHtml(keyTail(item.value))}${item.authStatus !== 'ready' ? '（不可用）' : ''}</option>`).join('')}</select></label>`}
+              ${pool ? this.poolKeyMarkup() : `<label class="field"><span>Key</span><select name="keyId" required>${this.store.keys.map((item) => `<option value="${item.id}" ${item.id === this.taskDraft.keyId ? 'selected' : ''} ${item.authStatus !== 'ready' ? 'disabled' : ''}>${escapeHtml(item.alias)} · ${escapeHtml(item.value)}${item.authStatus !== 'ready' ? '（不可用）' : ''}</option>`).join('')}</select></label>`}
               <label class="field"><span>模型</span><select name="modelChoice" required>${modelOptions}<option value="__custom__" ${this.taskDraft.modelChoice === '__custom__' ? 'selected' : ''}>自定义模型 ID…</option></select></label>
             </div>
             <div class="info-banner compact service-banner"><span aria-hidden="true">${icon('pulse')}</span><p><strong>API 服务</strong> ${pool ? '各成员使用自己的服务地址' : escapeHtml(key?.baseUrl ?? '—')}</p></div>
@@ -606,7 +604,7 @@ export class AppShell extends HTMLElement {
           <dl class="launch-summary">
             <div><dt>调度端</dt><dd data-summary-field="scheduler">${pool ? '服务端后台' : this.taskDraft.scheduler === 'both' ? '浏览器 + 服务端' : this.taskDraft.scheduler === 'server' ? '服务端' : '浏览器'}</dd></div>
             <div><dt>通道</dt><dd data-summary-field="channel"><span class="channel-logo ${this.taskDraft.channel === 'gpt' ? 'gpt-logo' : 'claude-logo'}">${this.taskDraft.channel === 'gpt' ? 'G' : 'C'}</span>${this.taskDraft.channel === 'gpt' ? 'GPT Responses' : 'Claude Messages'}</dd></div>
-            <div><dt>Key</dt><dd data-summary-field="key">${pool ? `已选 ${this.taskDraft.keyIds.length} 个 Key` : key ? `${escapeHtml(key.alias)} · ${escapeHtml(keyTail(key.value))}` : '—'}</dd></div>
+            <div><dt>Key</dt><dd data-summary-field="key">${pool ? `已选 ${this.taskDraft.keyIds.length} 个 Key` : key ? `${escapeHtml(key.alias)} · ${escapeHtml(key.value)}` : '—'}</dd></div>
             <div><dt>API 服务</dt><dd data-summary-field="base-url" title="${escapeHtml(key?.baseUrl ?? '')}">${pool ? '按成员分别连接' : escapeHtml(key?.baseUrl ?? '—')}</dd></div>
             <div><dt>模型</dt><dd data-summary-field="model">${escapeHtml(this.displayDraftModel())}</dd></div>
             <div><dt>重试</dt><dd data-summary-field="attempts">${pool ? '持续重试' : `最多 ${this.taskDraft.maxAttempts} 次`}</dd></div>
@@ -644,6 +642,21 @@ export class AppShell extends HTMLElement {
     `;
   }
 
+  private keyById(id: string): KeyRecord | undefined {
+    return this.store.keys.find((record) => record.id === id);
+  }
+
+  private keyLabel(keyId: string): string {
+    const key = this.keyById(keyId);
+    return key ? `${key.alias} · ${key.value}` : 'Key 已删除';
+  }
+
+  /** Card line: the task's own key, or the pool member currently keeping alive. */
+  private taskKeyLabel(task: Task): string {
+    const keyId = 'keyId' in task.config ? task.config.keyId : task.pool?.activeKeyId;
+    return keyId ? this.keyLabel(keyId) : `池内 ${task.pool?.members.length ?? 0} 个 Key`;
+  }
+
   private taskCardMarkup(task: Task): string {
     const status = taskStatusMeta(task);
     const notification = notificationMeta(task);
@@ -658,7 +671,7 @@ export class AppShell extends HTMLElement {
         <div class="task-card-select"><input type="checkbox" data-action="select-task" data-task-id="${task.id}" aria-label="选择任务 ${escapeHtml(task.config.name)}" ${this.selectedTaskIds.has(task.id) ? 'checked' : ''} /></div>
         <button class="task-card-main" type="button" data-action="open-task" data-task-id="${task.id}" aria-label="查看 ${escapeHtml(task.config.name)} 详情">
           <span class="channel-logo ${task.config.channel === 'gpt' ? 'gpt-logo' : 'claude-logo'}">${task.config.channel === 'gpt' ? 'G' : 'C'}</span>
-          <span class="task-title"><strong>${escapeHtml(task.config.name)}</strong><small><span class="scheduler-label ${task.scheduler}">${task.pool ? '服务端 · Key 池' : task.scheduler === 'server' ? '服务端' : '浏览器'}</span> ${escapeHtml(task.config.model)}</small></span>
+          <span class="task-title"><strong>${escapeHtml(task.config.name)}</strong><small><span class="scheduler-label ${task.scheduler}">${task.pool ? '服务端 · Key 池' : task.scheduler === 'server' ? '服务端' : '浏览器'}</span> ${escapeHtml(task.config.model)}</small><small class="task-key">Key：${escapeHtml(this.taskKeyLabel(task))}</small></span>
         </button>
         <div class="task-state"><span class="cell-label">状态</span><ar-status-pill label="${status.label}" tone="${status.tone}" dot></ar-status-pill><small>${escapeHtml(status.description)}</small></div>
         <div class="task-progress-cell"><span class="cell-label">${task.pool ? `成员 ${task.pool.members.filter(m => !m.disabled).length} / ${task.pool.members.length} · 第 ${task.pool.races} 次竞争` : `探活 ${task.probeAttempts} / ${maxAttempts}`}</span><div class="attempt-line"><strong>${task.attemptsMade}</strong><span>次 · 成功 ${task.successes}</span></div>${maxAttempts ? `<div class="progress-track" role="progressbar" aria-label="探活进度" aria-valuemin="0" aria-valuemax="${maxAttempts}" aria-valuenow="${task.probeAttempts}"><span style="width:${progress}%"></span></div>` : ''}</div>
@@ -815,7 +828,7 @@ export class AppShell extends HTMLElement {
               <div><dt>自动保活</dt><dd>${task.config.keepalive ? `${task.config.keepaliveMinSeconds}–${task.config.keepaliveMaxSeconds} 秒` : '关闭'}</dd></div>
               <div><dt>实际模型</dt><dd>${escapeHtml(task.config.model)}</dd></div>
               <div><dt>通道</dt><dd>${task.config.channel === 'gpt' ? 'GPT · /v1/responses' : 'Claude · /v1/messages?beta=true'}</dd></div>
-              <div><dt>API 服务</dt><dd>${'baseUrl' in task.config ? escapeHtml(task.config.baseUrl) : '按池成员分别连接'}</dd></div>
+              <div><dt>Key</dt><dd class="key-value">${'keyId' in task.config ? escapeHtml(this.keyLabel(task.config.keyId)) : `池任务 · ${task.pool?.members.length ?? 0} 个 Key`}</dd></div>              <div><dt>API 服务</dt><dd>${'baseUrl' in task.config ? escapeHtml(task.config.baseUrl) : '按池成员分别连接'}</dd></div>
               <div><dt>启动时间</dt><dd>${formatDateTime(task.startedAt)}</dd></div>
               <div><dt>最近成功</dt><dd data-drawer-field="accepted-at">${formatDateTime(task.acceptedAt)}</dd></div>
             </dl>
@@ -1620,8 +1633,7 @@ function numberField(
   return `<label class="field"><span>${escapeHtml(label)}</span><span class="input-unit"><input type="number" name="${escapeHtml(name)}" value="${value}" min="${min}" ${max === undefined ? '' : `max="${max}"`} step="${step}" required /><i>${escapeHtml(unit)}</i></span><small>${max === undefined ? `至少 ${min.toLocaleString()}，不设最大值` : `范围 ${min.toLocaleString()}–${max.toLocaleString()}`}</small></label>`;
 }
 
-function preferredModel(models: string[], channel: Channel): string {
-  if (!models.length) return '__custom__';
+function preferredModel(models: string[], channel: Channel): string {  if (!models.length) return '__custom__';
   if (channel === 'gpt') {
     return models.find((model) => model !== 'gpt-5-codex') ?? models[0]!;
   }

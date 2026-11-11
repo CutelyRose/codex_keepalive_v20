@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import { gzipSync } from 'node:zlib';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -102,8 +103,24 @@ async function jsonBody(request) {
 }
 
 function reply(response, status, value) {
-  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  response.end(status === 204 ? undefined : JSON.stringify(value));
+  send(response, status, status === 204 ? undefined : JSON.stringify(value),
+    { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+}
+
+/** Compression only pays off above roughly this size; small replies travel uncompressed. */
+const COMPRESS_MIN_BYTES = 1_000;
+
+function send(response, status, body, headers = {}) {
+  const payload = typeof body === 'string' ? Buffer.from(body) : body;
+  if (payload && payload.length >= COMPRESS_MIN_BYTES && /\bgzip\b/.test(response.req.headers['accept-encoding'] ?? '')) {
+    body = gzipSync(payload, { level: 6 });
+    headers['Content-Encoding'] = 'gzip';
+  } else body = payload;
+  // Caches must not hand a gzipped body to a client that cannot read it.
+  if (payload) headers.Vary = 'Accept-Encoding';
+  if (body) headers['Content-Length'] = body.length;
+  response.writeHead(status, headers);
+  response.end(response.req.method === 'HEAD' ? undefined : body);
 }
 
 /** Browser and server tasks share the site and notification queue. */
@@ -418,12 +435,11 @@ export async function startServer({
     let content;
     try { content = await readFile(join(ROOT, 'dist', file)); }
     catch (error) { if (error.code === 'ENOENT') throw problem(404, '页面尚未构建，请运行 npm run build'); throw error; }
-    response.writeHead(200, {
+    send(response, 200, content, {
       'Content-Type': file.endsWith('.js') ? 'text/javascript; charset=utf-8' : file.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/html; charset=utf-8',
-      'Content-Length': content.length, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
     });
-    response.end(request.method === 'HEAD' ? undefined : content);
   }
 
   engine = new ServerTaskEngine({

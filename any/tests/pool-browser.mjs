@@ -68,6 +68,10 @@ try {
   assert.equal(await evaluate("document.querySelector('[name=scheduler]').value"), 'server');
   await evaluate("document.querySelector('[name=poolKeyIds]').click(); document.querySelectorAll('[name=poolKeyIds]')[1].click(); true");
   assert.equal(await evaluate("document.querySelectorAll('[name=poolKeyIds]:checked').length"), 2);
+  assert.deepEqual(
+    await evaluate("[...document.querySelectorAll('.pool-key-option code.key-value')].map(node => node.textContent).sort()"),
+    Array.from({ length: 12 }, (_, index) => `sk-pool-test-${String(index).padStart(4, '0')}`).sort(),
+    'pool picker does not show the full keys');
   await evaluate("const search=document.querySelector('[name=keyQuery]');search.value='Pool Key 1';search.dispatchEvent(new Event('input',{bubbles:true}));true");
   assert.equal(await evaluate("document.querySelectorAll('[data-pool-key-search]:not([hidden])').length"), 4);
   await evaluate("document.querySelector('[name=keyQuery]').value='';document.querySelector('[name=keyQuery]').dispatchEvent(new Event('input',{bubbles:true}));true");
@@ -77,11 +81,15 @@ try {
   await writeFile(resolve('../artifacts/pool-form-desktop.png'), Buffer.from((await send('Page.captureScreenshot')).data, 'base64'));
   await evaluate("document.querySelector('#task-form').requestSubmit();true");
   await until(() => evaluate("document.querySelectorAll('.task-card').length===1 && document.body.innerText.includes('单号保活')"), 'pool did not start from the form');
+  assert.ok((await evaluate("document.querySelector('.task-card .task-key').textContent")).includes('sk-pool-test-'),
+    'task card does not show the key');
   const task = (await fixture.request('/api/tasks'))[0];
   assert.equal(task.pool.members.length, 2);
   assert.equal(task.config.concurrency, 2);
   await evaluate("document.querySelector('.task-card [data-action=open-task]').click();true");
   await until(() => evaluate("document.querySelectorAll('.pool-member').length===2"), 'member details did not open');
+  assert.equal(await evaluate("document.querySelectorAll('.pool-member code.key-value').length"), 2,
+    'pool members do not show their keys');
   fixture.state.mode = 'busy';
   await until(() => evaluate("document.querySelector('.task-drawer').innerText.includes('单号恢复')"), 'recovery was not shown');
   const recovering = (await fixture.request('/api/tasks'))[0];

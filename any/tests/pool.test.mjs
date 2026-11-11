@@ -26,6 +26,10 @@ test('server pool fans out across 12 keys, keeps one winner and survives stream 
   }
   const task = await request('/api/tasks', 'POST', { config }, 201);
   const read = async () => (await request('/api/tasks')).find(item => item.id === task.id);
+  // A pool task view is a few KB of repetitive JSON: it travels gzipped.
+  const listResponse = await fetch(`${fixture.url}/api/tasks`);
+  assert.equal(listResponse.headers.get('content-encoding'), 'gzip');
+  assert.ok((await listResponse.json()).length > 0);
   const won = await until(async () => { const task = await read(); return task.pool.phase === 'keeping' && task; }, 'pool did not select a winner');
   assert.equal(won.attemptsMade, 24);
   assert.equal(won.successes, 1);

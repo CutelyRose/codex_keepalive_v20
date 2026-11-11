@@ -34,7 +34,7 @@ AppStore 合并两端任务。ID 与 scheduler 标识执行者，操作路由到
 | src/live/request-builders.ts | 共用 GPT / Claude 请求构造 |
 | server.mjs | 登录会话、Key 与任务持久化、静态文件、服务端任务接口和通知队列 |
 
-服务端普通任务直接运行 `LiveTaskEngine`，与浏览器端是同一份代码；`ServerTaskEngine` 只增加服务端特有的恢复、限流和 Key 池。根目录 Python 终端程序与网页无关，保持独立可用。
+服务端普通任务直接运行 `LiveTaskEngine`，与浏览器端是同一份代码；`ServerTaskEngine` 只增加服务端特有的恢复、限流和 Key 池。
 
 构建时将验证、URL 规范化、鉴权和 `ServerTaskEngine` 输出至 `dist/server-core.mjs`，由 `server.mjs` 加载。两端每次请求都用同一份构造函数生成 GPT / Claude 请求体和工具定义。
 
@@ -107,7 +107,7 @@ Node 单线程处理流事件，首个成功事件确认唯一胜者并同步取
 | PATCH /api/keys/{id} | {baseUrl} 修改地址并清空模型缓存；或 {expectedBaseUrl, auth: AuthResult} 保存鉴权结果 |
 | DELETE /api/keys/{id} | 取消关联的服务端普通任务及整个关联池，并删除 Key |
 
-Key 存在 `data/notifications.sqlite` 的 `api_keys` 表，沿用服务器受限数据目录。Key 原文只对已登录的管理界面开放，供浏览器直接请求模型服务；前端不再持久化 Key。首次进入工作区时导入当前浏览器 Key，保留 ID；全部写入成功才清除原副本，重复导入按 ID 去重。地址变更后拒绝保存基于旧地址的鉴权结果。列表在工作区加载、进入 Key / 新建任务页面及手动刷新时读取。
+Key 存在 `data/notifications.sqlite` 的 `api_keys` 表，沿用服务器受限数据目录。Key 原文只对已登录的管理界面开放，供浏览器直接请求模型服务；前端不再持久化 Key。Key 管理、任务卡片、任务详情和池成员列表都按原文显示 Key，任务记录本身只保存 Key ID，通知只携带尾号。首次进入工作区时导入当前浏览器 Key，保留 ID；全部写入成功才清除原副本，重复导入按 ID 去重。地址变更后拒绝保存基于旧地址的鉴权结果。列表在工作区加载、进入 Key / 新建任务页面及手动刷新时读取。
 
 ## 服务端任务接口
 
@@ -126,6 +126,8 @@ Key 存在 `data/notifications.sqlite` 的 `api_keys` 表，沿用服务器受�
 | DELETE /api/tasks/{id} | 停止并删除任务记录 |
 
 前端约每 1.5 秒同步服务端状态，打开抽屉立即读取该任务详情，关闭后恢复概要同步。旧读取不能覆盖更新后的操作结果。关闭页面仅停止同步，不发送任务停止命令。浏览器任务直接请求模型服务，遵守 CORS 规则。
+
+静态资源与 1 KB 以上的 JSON 响应在客户端接受 gzip 时压缩传输，小响应保持原样。
 
 ## 保存与恢复
 

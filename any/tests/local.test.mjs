@@ -263,6 +263,8 @@ test('local server hosts both schedulers and durable notification delivery', asy
     keyTail: '0001', attempts: 2, elapsedMs: 1500, acceptedAt: clock, chatId: '-1001', botToken: '123456:local_test' };
   const home = await fetch(app.url);
   assert.equal(home.status, 200);
+  assert.equal(home.headers.get('content-encoding'), 'gzip');
+  assert.match(await home.text(), /<!doctype html>/i);
   assert.match(home.headers.get('content-security-policy'), /connect-src 'self' https: http:/);
   assert.deepEqual(await (await fetch(app.url + '/api/health')).json(), { ok: true });
   for (const path of ['/api/proxy', '/api/keepalive/task', '/api/scheduled-keepalive/task']) {
@@ -366,6 +368,12 @@ test('browser and server run together, recover keepalive and preserve backend ow
   let rows = await call('tasks');
   const recovered = await until(async () => (await call('tasks')).find(task => task.id === remote.id && task.successes >= 2), 'server recovery not recorded');
   assert.equal(recovered.probeAttempts, 0);
+  // The bundle and large JSON replies travel gzipped; small replies stay uncompressed.
+  const bundle = await fetch(`${app.url}/assets/app.js`);
+  assert.equal(bundle.headers.get('content-encoding'), 'gzip');
+  assert.match(bundle.headers.get('content-type'), /javascript/);
+  assert.ok((await bundle.text()).length > 100_000);
+  assert.equal((await fetch(`${app.url}/api/health`)).headers.get('content-encoding'), null);
   assert.deepEqual(recovered.events, []);
   const detailed = (await call(`tasks?detail=${remote.id}`)).find(task => task.id === remote.id);
   assert.equal(detailed.events.some(event => event.type === 'request.failed'), true);

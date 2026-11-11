@@ -17,12 +17,11 @@ ANYROUTER_ORIGIN=http://实际服务器IP:8787
 ANYROUTER_PASSWORD=替换为随机管理密码
 ```
 
-放行端口后访问上述地址，在登录页输入管理密码。Key 保存到服务器 SQLite，登录同一站点即可跨设备使用。完整配置、Compose、更新与备份见 [部署说明](DEPLOY.md)。
+放行端口后访问上述地址，在登录页输入管理密码。Key 保存到服务器 SQLite，登录同一站点即可跨设备使用；管理界面按原文显示 Key，任务卡片同时显示各自关联的 Key。完整配置、Compose、更新与备份见 [部署说明](DEPLOY.md)。
 
 ## 开发与文档
 
 - [网页使用与本地启动](any/README.md)
 - [双端调度实现](any/TECHNICAL.md)
-- [原终端版使用说明](使用说明.md)
 
 推送 `main` 自动触发 [Docker 工作流](https://github.com/CutelyRose/codex_keepalive_v20/actions/workflows/docker.yml)。测试和容器重启验证通过后，发布 `latest` 及完整提交 SHA 标签。

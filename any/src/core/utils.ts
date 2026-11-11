@@ -23,12 +23,6 @@ export function escapeHtml(value: unknown): string {
     .replaceAll("'", '&#039;');
 }
 
-export function maskKey(value: string): string {
-  const tail = value.slice(-4);
-  const prefix = value.startsWith('sk-') ? 'sk-' : '';
-  return `${prefix}••••••••••••${tail ? ` · ${tail}` : ''}`;
-}
-
 export function keyTail(value: string): string {
   return value.slice(-4).padStart(4, '•');
 }
@@ -106,20 +100,9 @@ export function countdownLabel(nextAttemptAt?: number, now = Date.now()): string
 
 export function truncateUtf8(value: string, maxBytes: number): string {
   const encoder = new TextEncoder();
-  const encoded = encoder.encode(value);
-  if (encoded.byteLength <= maxBytes) return value;
-
-  const suffix = '…';
-  const suffixBytes = encoder.encode(suffix).byteLength;
-  let end = Math.max(0, maxBytes - suffixBytes);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-
-  while (end > 0) {
-    try {
-      return `${decoder.decode(encoded.slice(0, end))}${suffix}`;
-    } catch {
-      end -= 1;
-    }
-  }
-  return suffixBytes <= maxBytes ? suffix : '';
+  const buffer = new Uint8Array(Math.max(0, maxBytes));
+  if (encoder.encodeInto(value, buffer).read === value.length) return value;
+  const budget = maxBytes - 3; // The "…" suffix is three UTF-8 bytes.
+  if (budget <= 0) return maxBytes >= 3 ? '…' : '';
+  return value.slice(0, encoder.encodeInto(value, buffer.subarray(0, budget)).read) + '…';
 }
