@@ -121,9 +121,17 @@ function reply(response, status, value) {
 /** Compression only pays off above roughly this size; small replies travel uncompressed. */
 const COMPRESS_MIN_BYTES = 1_000;
 
+function acceptsGzip(header = '') {
+  const encodings = new Map(header.toLowerCase().split(',').map(entry => {
+    const [name, quality = '1'] = entry.trim().split(/\s*;\s*q=/);
+    return [name, Number(quality)];
+  }));
+  return (encodings.get('gzip') ?? encodings.get('*') ?? 0) > 0;
+}
+
 function send(response, status, body, headers = {}) {
   const payload = typeof body === 'string' ? Buffer.from(body) : body;
-  if (payload && payload.length >= COMPRESS_MIN_BYTES && /\bgzip\b/.test(response.req.headers['accept-encoding'] ?? '')) {
+  if (payload && payload.length >= COMPRESS_MIN_BYTES && acceptsGzip(response.req.headers['accept-encoding'])) {
     body = gzipSync(payload, { level: 6 });
     headers['Content-Encoding'] = 'gzip';
   } else body = payload;

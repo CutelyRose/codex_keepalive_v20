@@ -1,6 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, get as httpGet } from 'node:http';
+import { gunzipSync } from 'node:zlib';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -84,6 +85,44 @@ test('SSE byte boundaries, cancellation and retry classification', async () => {
   assert.equal(retryableModelError('HTTP 401 invalid_api_key'), false);
   assert.equal(retryAfterMilliseconds('2'), 2000);
   assert.equal(retryAfterMilliseconds('Fri, 18 Sep 2026 00:00:02 GMT', Date.parse('2026-09-18T00:00:00Z')), 2000);
+});
+
+test('HTTP compression respects encoding weights and preserves response bytes', async t => {
+  const app = await startServer({ port: 0, dbPath: join(directory, 'compression', 'notifications.sqlite') });
+  t.after(() => app.close());
+  const request = (encoding, method = 'GET') => new Promise((resolveResponse, reject) => {
+    httpGet(app.url + '/assets/app.js', {
+      method, headers: encoding === undefined ? {} : { 'Accept-Encoding': encoding },
+    }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => resolveResponse({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) }));
+    }).on('error', reject);
+  });
+  const original = await request();
+  assert.equal(original.status, 200);
+  assert.equal(original.headers['content-encoding'], undefined);
+  assert.ok(original.body.length > 1000);
+  for (const [encoding, compressed] of [
+    ['', false], ['identity', false], ['br', false], ['gzip;q=0', false],
+    ['br;q=1, gzip;q=0.000', false], ['*;q=1, gzip;q=0', false],
+    ['*;q=0', false], ['gzip', true], ['GZIP;Q=0.5', true],
+    ['br, gzip; q=0.5', true], ['gzip;q=0.5, *;q=0', true], ['*;q=1', true],
+  ]) {
+    const response = await request(encoding);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers['content-encoding'], compressed ? 'gzip' : undefined, encoding);
+    assert.equal(response.headers.vary, 'Accept-Encoding');
+    assert.equal(response.headers['x-content-type-options'], 'nosniff');
+    assert.equal(Number(response.headers['content-length']), response.body.length);
+    assert.deepEqual(compressed ? gunzipSync(response.body) : response.body, original.body, encoding);
+  }
+  const get = await request('gzip'), head = await request('gzip', 'HEAD');
+  assert.equal(head.status, 200);
+  assert.equal(head.headers['content-encoding'], 'gzip');
+  assert.equal(head.headers['content-length'], get.headers['content-length']);
+  assert.equal(head.body.length, 0);
 });
 
 test('large probe and concurrency settings persist without fixed caps', () => {
