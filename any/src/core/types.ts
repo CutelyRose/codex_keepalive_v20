@@ -53,6 +53,8 @@ export interface TaskConfig extends NotificationSettings {
 export type PoolTaskConfig = Omit<TaskConfig, 'keyId' | 'baseUrl' | 'maxAttempts' | 'keepalive' | 'sessionId'> & {
   keyIds: string[];
   keepalive: true;
+  /** Seconds the dropped leader retries alone before the whole pool races; defaults to 15. */
+  recoverySeconds?: number;
 };
 export type ManagedTaskConfig = TaskConfig | PoolTaskConfig;
 export interface PoolMember {

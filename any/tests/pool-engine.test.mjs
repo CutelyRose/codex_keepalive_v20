@@ -39,7 +39,7 @@ function setup(t, count = 2, options = {}) {
   t.after(() => engine.dispose());
   const create = (size = count, extra = {}) => engine.createPool({ name: 'Pool test', keyIds: Array.from({ length: size }, (_, n) => `key-${n}`),
     channel: 'gpt', model: 'gpt-test', prompt: 'OK', concurrency: 1, intervalSeconds: .5, timeoutSeconds: 120, keepalive: true,
-    keepaliveMinSeconds: 1, keepaliveMaxSeconds: 1, oneMillion: false, telegramChatId: '', telegramBotToken: '', ...extra },
+    keepaliveMinSeconds: 1, keepaliveMaxSeconds: 1, recoverySeconds: 30, oneMillion: false, telegramChatId: '', telegramBotToken: '', ...extra },
   Array.from({ length: size }, (_, n) => ({ keyId: `key-${n}`, alias: `key-${n}`, keyTail: `000${n}`.slice(-4), baseUrl: 'http://127.0.0.1:1' })));
   const tick = async ms => { t.mock.timers.tick(ms); await settle(); };
   return { engine, server, notices, create, tick };
@@ -78,6 +78,18 @@ test('all members race, only the first success keeps alive and the others stop',
   assert.equal(server.calls.length, 13);
   assert.equal(last(server, 'key-0'), server.calls.at(-1));
   assert.equal(task.pool.members[1].attemptsMade, 1);
+});
+
+test('recovery window is per task and defaults to 15 seconds', async t => {
+  const context = setup(t);
+  const create = context.create;
+  context.create = () => create(2, { recoverySeconds: undefined });
+  const first = await recovering(context);
+  assert.equal(first.pool.recoveryDeadline, Date.now() + 15_000);
+  context.engine.cancel(first.id);
+  context.create = () => create(2, { recoverySeconds: 5 });
+  assert.equal((await recovering(context)).pool.recoveryDeadline, Date.now() + 5_000);
+  assert.throws(() => create(2, { recoverySeconds: 0 }), /recoverySeconds/);
 });
 
 test('leader recovering at 29.9 seconds keeps alive; failures never extend the deadline', async t => {

@@ -1,4 +1,4 @@
-import { LIMITS, MODEL_ID_PATTERN } from '../core/constants';
+import { DEFAULT_RECOVERY_SECONDS, LIMITS, MODEL_ID_PATTERN } from '../core/constants';
 import { DEFAULT_API_BASE_URL, normalizeApiBaseUrl } from '../core/api-url';
 import { AppStore } from '../core/store';
 import { serverRequest } from '../core/api-client';
@@ -55,6 +55,7 @@ interface TaskDraft extends NotificationSettings {
   keepalive: boolean;
   keepaliveMinSeconds: number;
   keepaliveMaxSeconds: number;
+  recoverySeconds: number;
   oneMillion: boolean;
 }
 
@@ -132,7 +133,7 @@ function memberStatus(task: Task, member: PoolMember): 'racing' | 'keeping' | 'r
 function taskStatusMeta(task: Task): { label: string; tone: string; description: string } {
   if (task.pool && isTaskActive(task)) {
     const member = task.pool.members.find(item => item.keyId === task.pool?.activeKeyId);
-    if (task.pool.phase === 'recovering') return { label: '单号恢复', tone: 'amber', description: `${member?.alias ?? '原保活号'} · 30 秒内独自重试` };
+    if (task.pool.phase === 'recovering') return { label: '单号恢复', tone: 'amber', description: `${member?.alias ?? '原保活号'} · ${('recoverySeconds' in task.config ? task.config.recoverySeconds : undefined) ?? DEFAULT_RECOVERY_SECONDS} 秒内独自重试` };
     if (task.pool.phase === 'keeping') return { label: '单号保活', tone: 'green', description: `${member?.alias ?? ''} · 尾号 ${member?.keyTail ?? ''}` };
     return { label: '全池挤入', tone: 'blue', description: `${task.pool.members.filter(item => !item.disabled).length} 个可用 Key 持续竞争` };
   }
@@ -586,11 +587,12 @@ export class AppShell extends HTMLElement {
               ${numberField('intervalSeconds', '请求间隔', this.taskDraft.intervalSeconds, LIMITS.intervalSeconds.min, LIMITS.intervalSeconds.max, 0.5, '秒')}
               ${numberField('timeoutSeconds', '首事件超时', this.taskDraft.timeoutSeconds, LIMITS.timeoutSeconds.min, LIMITS.timeoutSeconds.max, 1, '秒')}
             </div>
-            <p class="field-help">${pool ? '首个成功 Key 独自保活；失败或异常断流后独自恢复 30 秒，超时全池再挤。' : '探活按实际并发请求计数；成功后重置探活预算。保活每次发送一个请求，失败后按探活策略恢复。'}</p>
+            <p class="field-help">${pool ? '首个成功 Key 独自保活；失败或异常断流后在下方“单号恢复时长”内独自重试，超时全池再挤。' : '探活按实际并发请求计数；成功后重置探活预算。保活每次发送一个请求，失败后按探活策略恢复。'}</p>
             ${pool ? '<input type="hidden" name="keepalive" value="on">' : `<label class="switch-row"><span class="switch-control"><input type="checkbox" name="keepalive" ${this.taskDraft.keepalive ? 'checked' : ''} /><span class="switch-ui" aria-hidden="true"></span></span><span><strong>成功后自动保活</strong><small>关闭后，任务在首次成功时结束。</small></span></label>`}
             <div class="field-grid two-cols">
               ${numberField('keepaliveMinSeconds', '保活最短间隔', this.taskDraft.keepaliveMinSeconds, LIMITS.keepaliveMinSeconds.min, LIMITS.keepaliveMinSeconds.max, 0.5, '秒')}
               ${numberField('keepaliveMaxSeconds', '保活最长间隔', this.taskDraft.keepaliveMaxSeconds, LIMITS.keepaliveMaxSeconds.min, LIMITS.keepaliveMaxSeconds.max, 0.5, '秒')}
+              ${pool ? numberField('recoverySeconds', '单号恢复时长', this.taskDraft.recoverySeconds, LIMITS.recoverySeconds.min, LIMITS.recoverySeconds.max, 1, '秒') : ''}
             </div>
           </section>
 
@@ -1021,7 +1023,7 @@ export class AppShell extends HTMLElement {
     const config: TaskConfig = {
       name: String(data.get('name')).trim(),
       channel,
-      ...(pool ? { keyIds, keepalive: true as const } : { keyId, baseUrl: key.baseUrl, maxAttempts: Number(data.get('maxAttempts')), keepalive: data.get('keepalive') === 'on',
+      ...(pool ? { keyIds, keepalive: true as const, recoverySeconds: Number(data.get('recoverySeconds')) } : { keyId, baseUrl: key.baseUrl, maxAttempts: Number(data.get('maxAttempts')), keepalive: data.get('keepalive') === 'on',
         sessionId: String(data.get('sessionId') ?? '') }),
       model,
       prompt: String(data.get('prompt')).trim(),
@@ -1362,6 +1364,7 @@ export class AppShell extends HTMLElement {
       concurrency: Number(data.get('concurrency') ?? this.taskDraft.concurrency),
       keepaliveMinSeconds: Number(data.get('keepaliveMinSeconds') ?? this.taskDraft.keepaliveMinSeconds),
       keepaliveMaxSeconds: Number(data.get('keepaliveMaxSeconds') ?? this.taskDraft.keepaliveMaxSeconds),
+      recoverySeconds: Number(data.get('recoverySeconds') ?? this.taskDraft.recoverySeconds),
       telegramChatId: String(data.get('telegramChatId') ?? this.taskDraft.telegramChatId),
       telegramBotToken: String(data.get('telegramBotToken') ?? this.taskDraft.telegramBotToken),
       showdocPushUrl: String(data.get('showdocPushUrl') ?? this.taskDraft.showdocPushUrl ?? ''),
@@ -1411,6 +1414,7 @@ export class AppShell extends HTMLElement {
       keepalive: this.store.settings.keepalive,
       keepaliveMinSeconds: this.store.settings.keepaliveMinSeconds,
       keepaliveMaxSeconds: this.store.settings.keepaliveMaxSeconds,
+      recoverySeconds: DEFAULT_RECOVERY_SECONDS,
       telegramChatId: this.store.settings.telegramChatId,
       telegramBotToken: this.store.settings.telegramBotToken,
       showdocPushUrl: this.store.settings.showdocPushUrl,

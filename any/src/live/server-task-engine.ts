@@ -1,3 +1,4 @@
+import { DEFAULT_RECOVERY_SECONDS } from '../core/constants';
 import { notificationConfigured, validatePoolTaskConfig } from '../core/task-config';
 import type { ManagedTask, PoolMember, PoolTaskConfig, Task, TaskConfig } from '../core/types';
 import { isTaskActive, isTerminalStatus, makeId, randomUUID } from '../core/utils';
@@ -13,7 +14,8 @@ import {
 export const MAX_SERVER_TASKS = 128;
 /** Rounds in flight across all server tasks; a pool holds one slot while any member request is open. */
 export const MAX_SERVER_ROUNDS = 8;
-const RECOVERY_MS = 30_000;
+/** Tasks saved before the setting existed have no value and take the default. */
+const recoverySeconds = (task: Task): number => (task.config as { recoverySeconds?: number }).recoverySeconds ?? DEFAULT_RECOVERY_SECONDS;
 
 interface MemberRound extends RoundState {
   keyId: string;
@@ -119,7 +121,7 @@ export class ServerTaskEngine extends LiveTaskEngine {
     if (!isTaskActive(task)) return false;
     this.stop(task);
     task.status = 'paused';
-    this.addEvent(task, 'task.paused', '任务已暂停', '继续后原保活号重新获得 30 秒恢复期。', 'warning');
+    this.addEvent(task, 'task.paused', '任务已暂停', `继续后原保活号重新获得 ${recoverySeconds(task)} 秒恢复期。`, 'warning');
     this.emit();
     return true;
   }
@@ -225,9 +227,9 @@ export class ServerTaskEngine extends LiveTaskEngine {
 
   private recover(task: PoolTask, at: number): void {
     if (task.pool.recoveryDeadline === undefined) {
-      task.pool.recoveryDeadline = at + RECOVERY_MS;
+      task.pool.recoveryDeadline = at + recoverySeconds(task) * 1000;
       task.pool.phase = 'recovering';
-      this.addEvent(task, 'pool.recovering', '保活号独自恢复', '30 秒内未成功则全池重新挤入。', 'warning');
+      this.addEvent(task, 'pool.recovering', '保活号独自恢复', `${recoverySeconds(task)} 秒内未成功则全池重新挤入。`, 'warning');
     }
     task.healthy = false;
   }

@@ -1,4 +1,4 @@
-import { LIMITS, MODEL_ID_PATTERN } from './constants';
+import { DEFAULT_RECOVERY_SECONDS, LIMITS, MODEL_ID_PATTERN } from './constants';
 import { normalizeApiBaseUrl } from './api-url';
 import type { ManagedTaskConfig, NotificationSettings, PoolTaskConfig, TaskConfig } from './types';
 
@@ -96,5 +96,8 @@ export function validatePoolTaskConfig(input: PoolTaskConfig): PoolTaskConfig {
   if ('keyId' in config || 'baseUrl' in config || 'maxAttempts' in config || 'sessionId' in config) {
     throw new Error('Key 池不接受单 Key 地址、探活次数上限或指定会话 ID');
   }
-  return { ...config, keyIds, keepalive: true };
+  const recoverySeconds = config.recoverySeconds ?? DEFAULT_RECOVERY_SECONDS;
+  const { min, max } = LIMITS.recoverySeconds;
+  if (!Number.isFinite(recoverySeconds) || recoverySeconds < min || recoverySeconds > max) throw new Error('recoverySeconds 超出范围');
+  return { ...config, keyIds, keepalive: true, recoverySeconds };
 }

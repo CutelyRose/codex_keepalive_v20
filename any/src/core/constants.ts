@@ -22,7 +22,11 @@ export const LIMITS = Object.freeze({
   concurrency: { min: 1 },
   keepaliveMinSeconds: { min: 0.5, max: 86_400 },
   keepaliveMaxSeconds: { min: 0.5, max: 86_400 },
+  recoverySeconds: { min: 1, max: 3_600 },
 });
+
+/** Pool tasks: how long the dropped leader retries alone before the whole pool races again. */
+export const DEFAULT_RECOVERY_SECONDS = 15;
 
 export const STORAGE_KEYS = Object.freeze({
   keys: 'anyrouter-console:keys:v1',

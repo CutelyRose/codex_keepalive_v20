@@ -42,7 +42,7 @@ test('server pool fans out across 12 keys, keeps one winner and survives stream 
   for (const [token, count] of standbyCounts) assert.equal(state.counts.get(token), count, 'standby key sent another request');
   state.failRemaining = 2;
   const recovering = await until(async () => { const task = await read(); return task.pool.phase === 'recovering' && task; }, 'failure did not start recovery');
-  assert.ok(recovering.pool.recoveryDeadline > Date.now() + 28000);
+  assert.ok(recovering.pool.recoveryDeadline > Date.now() + 13000);
   const deadline = recovering.pool.recoveryDeadline;
   await until(async () => (await read()).pool.phase === 'keeping', 'leader did not recover alone');
   for (const [token, count] of standbyCounts) assert.equal(state.counts.get(token), count);
