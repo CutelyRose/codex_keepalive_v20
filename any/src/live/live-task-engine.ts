@@ -1,11 +1,12 @@
-import { MAX_EVENTS, MAX_RESPONSE_SUMMARY_BYTES } from '../core/constants';
-import { notificationConfigured, validateTaskConfig } from '../core/task-config';
+import { DEFAULT_RECOVERY_SECONDS, MAX_EVENTS, MAX_RESPONSE_SUMMARY_BYTES } from '../core/constants';
+import { isRotateTaskConfig, notificationConfigured, validateSingleTaskConfig } from '../core/task-config';
 import type {
   NotificationClient,
   NotificationPayload,
   NotificationReceipt,
   PoolMember,
   Scheduler,
+  SingleKeyTaskConfig,
   Task,
   TaskConfig,
   TaskEvent,
@@ -46,6 +47,15 @@ export interface AttemptLane {
   summary: string;
 }
 
+export const rotationRecoverySeconds = (task: Task): number =>
+  ('recoverySeconds' in task.config ? task.config.recoverySeconds : undefined) ?? DEFAULT_RECOVERY_SECONDS;
+
+function nextSessionId(current: string): string {
+  let next = randomUUID();
+  while (next === current) next = randomUUID();
+  return next;
+}
+
 /** Shared state for one round of parallel lanes; Key pools run one round per member. */
 export interface RoundState {
   won: boolean;
@@ -53,7 +63,7 @@ export interface RoundState {
   /** A one-lane ordinary round streams straight into the task summary. */
   solo: boolean;
   /** Request settings; pool members use their own address and session. */
-  config: TaskConfig;
+  config: SingleKeyTaskConfig;
   sessionId: string;
   token?: string;
   /** Pool rounds keep task history to scheduling events. */
@@ -77,6 +87,7 @@ export interface LaneResult {
 export interface TaskRuntime {
   generation: number;
   retryTimer?: TimerHandle;
+  recoveryTimer?: TimerHandle;
   lanes: Set<AttemptLane>;
   notificationTimer?: TimerHandle;
   notificationInFlight?: boolean;
@@ -89,7 +100,7 @@ export interface LiveTaskEngineOptions {
   notificationPollMs?: number;
   onChange?: (immediate: boolean) => void;
   now?: () => number;
-  buildRequest?: (config: TaskConfig, token: string, sessionId: string) => BuiltRequest;
+  buildRequest?: (config: SingleKeyTaskConfig, token: string, sessionId: string) => BuiltRequest;
   scheduler?: Scheduler;
 }
 
@@ -146,6 +157,7 @@ export class LiveTaskEngine {
     for (const source of tasks) {
       const task = cloneTask(source);
       if (isTaskActive(task)) {
+        if (task.rotation) delete task.rotation.recoveryDeadline;
         task.pausedFrom = task.status;
         task.status = 'paused';
         task.nextAttemptAt = undefined;
@@ -168,20 +180,22 @@ export class LiveTaskEngine {
     if (tasks.length) this.emit();
   }
 
-  create(config: TaskConfig): Task {
-    config = validateTaskConfig(config);
+  create(config: SingleKeyTaskConfig): Task {
+    const validated = validateSingleTaskConfig(config);
+    const rotate = isRotateTaskConfig(validated);
     const now = this.now();
     const task: Task = {
       id: makeId('task'),
       scheduler: this.scheduler,
-      sessionId: config.sessionId ?? randomUUID(),
-      config: { ...config },
+      sessionId: validated.sessionId ?? randomUUID(),
+      config: { ...validated },
+      ...(rotate ? { rotation: { phase: 'squeezing', rotations: 0 } } : {}),
       status: 'running',
       attemptsMade: 0,
       probeAttempts: 0,
       successes: 0,
       healthy: false,
-      notificationConfigured: notificationConfigured(config),
+      notificationConfigured: notificationConfigured(validated),
       startedAt: now,
       updatedAt: now,
       responseSummary: '',
@@ -191,7 +205,7 @@ export class LiveTaskEngine {
     };
     this.tasks.set(task.id, task);
     this.runtimes.set(task.id, { generation: 0, lanes: new Set() });
-    this.addEvent(task, 'task.created', '任务已创建', `${this.scheduler === 'server' ? '服务端' : '浏览器'}独立调度器已启动。`, 'info');
+    this.addEvent(task, 'task.created', '任务已创建', `${this.scheduler === 'server' ? '服务端' : '浏览器'}${rotate ? '换会话保活' : '独立'}调度器已启动。`, 'info');
     this.emit();
     this.scheduleAttempt(task, 0);
     return task;
@@ -202,11 +216,20 @@ export class LiveTaskEngine {
     if (!task || !isTaskActive(task)) return false;
     const previous = task.status;
     this.stopModelWork(id);
+    if (task.rotation) delete task.rotation.recoveryDeadline;
     task.pausedFrom = previous;
     task.status = 'paused';
     task.nextAttemptAt = undefined;
     task.updatedAt = this.now();
-    this.addEvent(task, 'task.paused', '任务已暂停', '继续后从当前时间调度，不补发积压请求。', 'warning');
+    this.addEvent(
+      task,
+      'task.paused',
+      '任务已暂停',
+      task.rotation && task.rotation.phase !== 'squeezing'
+        ? `继续后原会话重新获得 ${rotationRecoverySeconds(task)} 秒恢复期。`
+        : '继续后从当前时间调度，不补发积压请求。',
+      'warning',
+    );
     this.emit();
     return true;
   }
@@ -214,13 +237,27 @@ export class LiveTaskEngine {
   resume(id: string): boolean {
     const task = this.tasks.get(id);
     if (!task || task.status !== 'paused') return false;
-    if (!task.healthy && task.probeAttempts >= task.config.maxAttempts) {
+    if ('maxAttempts' in task.config && !task.healthy && task.probeAttempts >= task.config.maxAttempts) {
       this.exhaust(task);
       return false;
     }
+    const now = this.now();
+    if (task.rotation) {
+      task.status = 'waiting';
+      task.pausedFrom = undefined;
+      task.updatedAt = now;
+      if (task.rotation.phase !== 'squeezing') {
+        delete task.rotation.recoveryDeadline;
+        this.beginRotationRecovery(task, now);
+      }
+      const delayMs = Math.max(0, (task.rotation.retryAfterAt ?? 0) - now);
+      this.addEvent(task, 'task.resumed', '任务已继续', '下一次请求将按当前会话继续发起。', 'info');
+      this.scheduleAttempt(task, delayMs);
+      return true;
+    }
     task.status = 'running';
     task.pausedFrom = undefined;
-    task.updatedAt = this.now();
+    task.updatedAt = now;
     this.addEvent(task, 'task.resumed', '任务已继续', '下一次请求将从当前时间立即发起。', 'info');
     this.emit();
     this.scheduleAttempt(task, 0);
@@ -231,6 +268,7 @@ export class LiveTaskEngine {
     const task = this.tasks.get(id);
     if (!task || isTerminalStatus(task.status) || (isAcceptedStatus(task.status) && !task.config.keepalive)) return false;
     this.clearAllRuntime(id);
+    if (task.rotation) delete task.rotation.recoveryDeadline;
     task.status = 'cancelled';
     task.nextAttemptAt = undefined;
     task.completedAt = this.now();
@@ -243,18 +281,22 @@ export class LiveTaskEngine {
   retryNow(id: string): boolean {
     const task = this.tasks.get(id);
     if (!task || !['waiting', 'keepalive', 'paused'].includes(task.status)) return false;
-    if (!task.healthy && task.probeAttempts >= task.config.maxAttempts) {
+    if (task.rotation && task.status === 'paused') return this.resume(id);
+    if ('maxAttempts' in task.config && !task.healthy && task.probeAttempts >= task.config.maxAttempts) {
       this.exhaust(task);
       return false;
     }
+    if (this.expireRotation(task)) return true;
     this.stopModelWork(id);
+    this.armRecoveryTimer(task);
+    const delayMs = task.rotation ? Math.max(0, (task.rotation.retryAfterAt ?? 0) - this.now()) : 0;
     task.status = 'running';
     task.pausedFrom = undefined;
     task.nextAttemptAt = undefined;
     task.updatedAt = this.now();
     this.addEvent(task, 'task.retry-now', '立即重试', '已跳过剩余等待时间。', 'info');
     this.emit();
-    this.scheduleAttempt(task, 0);
+    this.scheduleAttempt(task, delayMs);
     return true;
   }
 
@@ -288,6 +330,63 @@ export class LiveTaskEngine {
     globalThis.document?.removeEventListener('visibilitychange', this.onPollEnvironmentChange);
   }
 
+  protected armRecoveryTimer(task: Task): void {
+    const deadline = task.rotation?.recoveryDeadline;
+    if (this.disposed || deadline === undefined || !isTaskActive(task)) return;
+    const runtime = this.ensureRuntime(task.id);
+    if (runtime.recoveryTimer) globalThis.clearTimeout(runtime.recoveryTimer);
+    runtime.recoveryTimer = globalThis.setTimeout(() => {
+      runtime.recoveryTimer = undefined;
+      this.expireRotation(task);
+    }, Math.min(MAX_TIMER_MS, Math.max(0, deadline - this.now())));
+  }
+
+  protected beginRotationRecovery(task: Task, at: number, reason?: string): void {
+    if (!task.rotation) return;
+    if (task.rotation.recoveryDeadline === undefined) {
+      const seconds = rotationRecoverySeconds(task);
+      task.rotation.recoveryDeadline = at + seconds * 1_000;
+      task.rotation.phase = 'recovering';
+      this.addEvent(
+        task,
+        'session.recovering',
+        '原会话恢复中',
+        reason ?? `${seconds} 秒内重试原会话 ${task.sessionId}，超时未恢复将切换新 Session-Id。`,
+        'warning',
+      );
+    }
+    task.healthy = false;
+    this.armRecoveryTimer(task);
+  }
+
+  /** Recovery deadline wins every tie: checked on timer, before new rounds, and before stream events. */
+  protected expireRotation(task: Task): boolean {
+    const rotation = task.rotation;
+    if (this.disposed || !rotation || rotation.recoveryDeadline === undefined || !isTaskActive(task)) return false;
+    const now = this.now();
+    if (now < rotation.recoveryDeadline) return false;
+    const previousSessionId = task.sessionId;
+    this.stopModelWork(task.id);
+    delete rotation.recoveryDeadline;
+    rotation.phase = 'squeezing';
+    rotation.rotations += 1;
+    task.sessionId = nextSessionId(previousSessionId);
+    task.healthy = false;
+    task.probeAttempts = 0;
+    task.status = 'waiting';
+    task.completedAt = undefined;
+    task.updatedAt = now;
+    this.addEvent(
+      task,
+      'session.rotated',
+      '已切换新 Session-Id',
+      `原会话 ${previousSessionId} 恢复超时，已切换为 ${task.sessionId} 重新挤占（第 ${rotation.rotations} 次）。`,
+      'warning',
+    );
+    this.scheduleAttempt(task, Math.max(0, (rotation.retryAfterAt ?? 0) - now));
+    return true;
+  }
+
   protected scheduleAttempt(task: Task, delayMs: number): void {
     if (this.disposed || !isSchedulableStatus(task.status) || isAcceptedStatus(task.status)) return;
     const runtime = this.ensureRuntime(task.id);
@@ -319,17 +418,25 @@ export class LiveTaskEngine {
       !isSchedulableStatus(task.status) ||
       isAcceptedStatus(task.status)
     ) return;
-    if (!task.healthy && task.probeAttempts >= task.config.maxAttempts) {
+    if (this.expireRotation(task)) return;
+    if ('maxAttempts' in task.config && !task.healthy && task.probeAttempts >= task.config.maxAttempts) {
       this.exhaust(task);
       return;
     }
 
     const token = this.getKey(task.config.keyId)?.trim();
     const generation = ++runtime.generation;
-    const laneCount = task.healthy ? 1 : Math.min(task.config.concurrency, task.config.maxAttempts - task.probeAttempts);
+    const laneCount = task.healthy
+      ? 1
+      : 'maxAttempts' in task.config
+        ? Math.min(task.config.concurrency, task.config.maxAttempts - task.probeAttempts)
+        : task.config.concurrency;
     const round: RoundState = {
       won: false, lanes: [], solo: laneCount === 1, config: task.config, sessionId: task.sessionId, token, quiet: false,
-      current: () => this.isCurrent(task, generation),
+      current: () => {
+        this.expireRotation(task);
+        return this.isCurrent(task, generation);
+      },
       win: (lane, type) => { winRound(round, lane); this.accept(task, type, token as string); },
     };
 
@@ -360,7 +467,32 @@ export class LiveTaskEngine {
 
     if (this.disposed || !this.isCurrent(task, generation)) return;
     if (round.won) {
-      const detail = results.find((result) => result.accepted)?.detail;
+      const winner = results.find((result) => result.accepted);
+      const detail = winner?.detail;
+      if (task.rotation && detail !== undefined) {
+        const now = this.now();
+        task.lastError = detail;
+        task.updatedAt = now;
+        if (winner?.retryable === false) {
+          this.stopModelWork(task.id);
+          delete task.rotation.recoveryDeadline;
+          task.healthy = false;
+          task.status = 'exhausted';
+          task.stopReason = 'permanent-error';
+          task.completedAt = now;
+          task.nextAttemptAt = undefined;
+          this.addEvent(task, 'task.permanent-error', '错误停止', `${detail}；自动重试已停止，请修正配置后重新开始。`, 'danger');
+          this.emit();
+          return;
+        }
+        task.rotation.retryAfterAt = Math.max(task.rotation.retryAfterAt ?? 0, now + (winner?.retryAfterMs ?? 0));
+        this.beginRotationRecovery(task, now, `${detail}；原会话将在 ${rotationRecoverySeconds(task)} 秒恢复期内重试，超时切换新 Session-Id。`);
+        if (!this.expireRotation(task)) {
+          task.status = 'waiting';
+          this.scheduleAttempt(task, Math.max(0, task.config.intervalSeconds * 1000, (task.rotation.retryAfterAt ?? 0) - now));
+        }
+        return;
+      }
       task.completedAt = this.now();
       task.updatedAt = this.now();
       task.lastError = detail;
@@ -518,8 +650,17 @@ export class LiveTaskEngine {
     const runtime = this.ensureRuntime(task.id);
     if (runtime.retryTimer) globalThis.clearTimeout(runtime.retryTimer);
     runtime.retryTimer = undefined;
+    if (runtime.recoveryTimer) globalThis.clearTimeout(runtime.recoveryTimer);
+    runtime.recoveryTimer = undefined;
     const now = this.now();
-    const shouldNotify = !task.healthy && (!task.lastNotifiedAt || now - task.lastNotifiedAt >= 300_000);
+    const activeSessionId = member?.sessionId ?? task.sessionId;
+    const sessionChanged = Boolean(task.rotation && task.rotation.notifiedSessionId !== activeSessionId);
+    const shouldNotify = !task.healthy && (sessionChanged || !task.lastNotifiedAt || now - task.lastNotifiedAt >= 300_000);
+    if (task.rotation) {
+      delete task.rotation.recoveryDeadline;
+      task.rotation.phase = 'keeping';
+      task.rotation.notifiedSessionId = activeSessionId;
+    }
     task.healthy = true;
     task.probeAttempts = 0;
     task.successes += 1;
@@ -533,33 +674,56 @@ export class LiveTaskEngine {
       eventType,
       '已成功挤入',
       member ? `${member.alias} · 尾号 ${member.keyTail} 独自保活。`
+        : task.rotation ? `会话 ${task.sessionId} 保活中（已换会话 ${task.rotation.rotations} 次）。`
         : task.config.keepalive ? '成功后按保活间隔继续请求；保活失败则恢复探活。' : `${eventType} 已到达；本任务成功后结束。`,
       'success',
     );
     this.emit();
     if (shouldNotify) {
       task.lastNotifiedAt = now;
-      void this.startNotification(task, token, member?.alias);
+      void this.startNotification(task, token, member);
     }
   }
 
   private failAttempt(task: Task, detail: string, retryable = true, retryAfterMs = 0): void {
     if (!isSchedulableStatus(task.status) || isAcceptedStatus(task.status)) return;
+    const now = this.now();
+    const wasHealthy = task.healthy;
     task.lastError = detail;
-    if (task.healthy) task.probeAttempts = 1;
+    if (wasHealthy) task.probeAttempts = 1;
     task.healthy = false;
-    task.updatedAt = this.now();
+    task.updatedAt = now;
     if (!retryable) {
       this.stopModelWork(task.id);
+      if (task.rotation) delete task.rotation.recoveryDeadline;
       task.status = 'exhausted';
       task.stopReason = 'permanent-error';
-      task.completedAt = this.now();
+      task.completedAt = now;
       task.nextAttemptAt = undefined;
       this.addEvent(task, 'task.permanent-error', '错误停止', `${detail}；自动重试已停止，请修正配置后重新开始。`, 'danger');
       this.emit();
       return;
     }
-    const willRetry = task.probeAttempts < task.config.maxAttempts;
+    if (task.rotation) {
+      task.rotation.retryAfterAt = Math.max(task.rotation.retryAfterAt ?? 0, now + retryAfterMs);
+      if (wasHealthy) this.beginRotationRecovery(task, now);
+      if (this.expireRotation(task)) return;
+      const transient = isTransientHttpFailure(detail);
+      this.addEvent(
+        task,
+        'request.failed',
+        transient ? '服务繁忙，等待重试' : '本次未挤入',
+        detail,
+        transient ? 'warning' : 'danger',
+      );
+      this.scheduleAttempt(
+        task,
+        Math.max(0, (task.lastAttemptAt ?? now) + task.config.intervalSeconds * 1000 - now, (task.rotation.retryAfterAt ?? 0) - now),
+      );
+      return;
+    }
+    const maxAttempts = 'maxAttempts' in task.config ? task.config.maxAttempts : Number.MAX_SAFE_INTEGER;
+    const willRetry = task.probeAttempts < maxAttempts;
     const transient = willRetry && isTransientHttpFailure(detail);
     this.addEvent(
       task,
@@ -568,11 +732,11 @@ export class LiveTaskEngine {
       detail,
       transient ? 'warning' : 'danger',
     );
-    if (task.probeAttempts >= task.config.maxAttempts) {
+    if (task.probeAttempts >= maxAttempts) {
       this.exhaust(task);
       return;
     }
-    this.scheduleAttempt(task, Math.max(0, (task.lastAttemptAt ?? this.now()) + task.config.intervalSeconds * 1000 - this.now(), retryAfterMs));
+    this.scheduleAttempt(task, Math.max(0, (task.lastAttemptAt ?? now) + task.config.intervalSeconds * 1000 - now, retryAfterMs));
   }
 
   protected exhaust(task: Task): void {
@@ -581,29 +745,32 @@ export class LiveTaskEngine {
     task.nextAttemptAt = undefined;
     task.completedAt = this.now();
     task.updatedAt = this.now();
+    const maxAttempts = 'maxAttempts' in task.config ? task.config.maxAttempts : task.probeAttempts;
     this.addEvent(
       task,
       'task.exhausted',
       '尝试次数已耗尽',
-      `本轮探活已完成 ${task.probeAttempts}/${task.config.maxAttempts} 次尝试。`,
+      `本轮探活已完成 ${task.probeAttempts}/${maxAttempts} 次尝试。`,
       'danger',
     );
     this.emit();
   }
 
-  private async startNotification(task: Task, token: string, member?: string): Promise<void> {
+  private async startNotification(task: Task, token: string, member?: PoolMember): Promise<void> {
     if (!task.notificationConfigured || !task.acceptedAt) return;
     task.notificationStatus = 'queued';
     task.notificationId = undefined;
     this.addEvent(task, 'notification.queued', '通知待发送', '通知已提交到 通知服务独立队列。', 'info');
     this.emit();
 
+    const sessionId = member?.sessionId ?? task.sessionId;
     const payload: NotificationPayload = {
-      taskId: `${task.id}:${task.acceptedAt}`,
-      taskName: member ? `${task.config.name} · ${member}` : task.config.name,
+      taskId: task.rotation ? `${task.id}:${sessionId}:${task.acceptedAt}` : `${task.id}:${task.acceptedAt}`,
+      taskName: member ? `${task.config.name} · ${member.alias}` : task.config.name,
       channel: task.config.channel,
       model: task.config.model,
       keyTail: keyTail(token),
+      sessionId,
       attempts: task.attemptsMade,
       elapsedMs: task.acceptedAt - task.startedAt,
       acceptedAt: task.acceptedAt,
@@ -745,6 +912,8 @@ export class LiveTaskEngine {
     runtime.generation += 1;
     if (runtime.retryTimer) globalThis.clearTimeout(runtime.retryTimer);
     runtime.retryTimer = undefined;
+    if (runtime.recoveryTimer) globalThis.clearTimeout(runtime.recoveryTimer);
+    runtime.recoveryTimer = undefined;
     for (const lane of runtime.lanes) {
       this.clearLaneTimers(lane);
       lane.controller.abort();
@@ -784,6 +953,7 @@ function cloneTask(task: Task): Task {
   return {
     ...task,
     config: { ...task.config },
+    ...(task.rotation ? { rotation: { ...task.rotation } } : {}),
     events: task.events.map((event) => ({ ...event })),
   };
 }

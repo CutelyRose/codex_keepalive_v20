@@ -2,7 +2,7 @@ import { DEFAULT_SETTINGS, STORAGE_KEYS } from './constants';
 import { AnyRouterGateway } from '../live/anyrouter-gateway';
 import { LiveTaskEngine } from '../live/live-task-engine';
 import { ServerTaskClient } from '../live/server-task-client';
-import { validateTaskConfig, validatePoolTaskConfig } from './task-config';
+import { validateSingleTaskConfig, validatePoolTaskConfig } from './task-config';
 import { loadSettings, loadTasks, saveSettings, saveTasks } from './storage';
 import type { AppSettings, KeyRecord, SchedulerChoice, StoreChangeDetail, ManagedTask as Task, ManagedTaskConfig as TaskConfig } from './types';
 import { normalizeApiBaseUrl } from './api-url';
@@ -160,7 +160,7 @@ export class AppStore extends EventTarget {
     const keyId = config.keyId;
     const key = this.keys.find((record) => record.id === keyId);
     if (!key || key.authStatus !== 'ready') throw new Error('任务对应的 Key 未通过鉴权');
-    config = validateTaskConfig({ ...config, baseUrl: key.baseUrl });
+    config = validateSingleTaskConfig({ ...config, baseUrl: key.baseUrl });
     const tasks: Task[] = [];
     if (scheduler !== 'browser') tasks.push(await this.server.create(config));
     if (scheduler !== 'server') tasks.push(this.browser.create(config));

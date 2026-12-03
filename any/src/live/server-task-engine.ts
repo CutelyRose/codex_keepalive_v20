@@ -1,10 +1,11 @@
 import { DEFAULT_RECOVERY_SECONDS } from '../core/constants';
 import { notificationConfigured, validatePoolTaskConfig } from '../core/task-config';
-import type { ManagedTask, PoolMember, PoolTaskConfig, Task, TaskConfig } from '../core/types';
+import type { ManagedTask, PoolMember, PoolTaskConfig, SingleKeyTaskConfig, Task, TaskConfig } from '../core/types';
 import { isTaskActive, isTerminalStatus, makeId, randomUUID } from '../core/utils';
 import {
   LiveTaskEngine,
   MAX_TIMER_MS,
+  rotationRecoverySeconds,
   type AttemptLane,
   type LaneResult,
   type LiveTaskEngineOptions,
@@ -50,7 +51,7 @@ export class ServerTaskEngine extends LiveTaskEngine {
     super({ ...options, scheduler: 'server' });
   }
 
-  override create(config: TaskConfig): Task {
+  override create(config: SingleKeyTaskConfig): Task {
     this.checkCapacity();
     return super.create(config);
   }
@@ -97,8 +98,29 @@ export class ServerTaskEngine extends LiveTaskEngine {
           task.status = 'waiting';
           this.tick(task.id);
         }
+      } else if (task.rotation) {
+        if (active) {
+          const delayMs = Math.max(0, (task.rotation.retryAfterAt ?? 0) - now);
+          if (task.rotation.phase === 'keeping' || task.healthy) {
+            delete task.rotation.recoveryDeadline;
+            this.beginRotationRecovery(task, now, `服务重启，原会话 ${task.sessionId} 进入 ${rotationRecoverySeconds(task)} 秒恢复验证期。`);
+            task.status = 'waiting';
+            this.scheduleAttempt(task, delayMs);
+          } else if (task.rotation.phase === 'recovering') {
+            task.status = 'waiting';
+            if (!this.expireRotation(task)) {
+              this.armRecoveryTimer(task);
+              this.addEvent(task, 'task.restored', '服务端任务已恢复', '按保存的恢复截止时间继续验证原会话。', 'info');
+              this.scheduleAttempt(task, delayMs);
+            }
+          } else {
+            task.status = 'waiting';
+            this.addEvent(task, 'task.restored', '服务端任务已恢复', '按保存的状态继续挤占。', 'info');
+            this.scheduleAttempt(task, Math.max(0, (task.nextAttemptAt ?? now) - now, delayMs));
+          }
+        }
       } else if (active) {
-        if (!task.healthy && task.probeAttempts >= task.config.maxAttempts) {
+        if ('maxAttempts' in task.config && !task.healthy && task.probeAttempts >= task.config.maxAttempts) {
           task.status = 'exhausted';
           task.completedAt = now;
         } else {

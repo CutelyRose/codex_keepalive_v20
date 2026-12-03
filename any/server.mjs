@@ -69,9 +69,14 @@ function notificationPayload(input) {
       serverchanSendKey: input.sendKey, serverchanTags: input.tags, showdocPushUrl: input.showdocUrl });
   } catch (error) { throw problem(400, error.message); }
   if (!notificationConfigured(config)) throw problem(400, '请填写所选通知方式的推送参数');
+  const sessionId = input.sessionId === undefined ? undefined : textField(input.sessionId, '会话 ID', 100);
+  if (sessionId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
+    throw problem(400, '会话 ID 格式无效');
+  }
   return {
     taskId: textField(input.taskId, '任务 ID', 200), taskName: textField(input.taskName, '任务名称', 100),
     channel: input.channel, model, keyTail: textField(input.keyTail, 'Key 尾号', 4),
+    ...(sessionId ? { sessionId } : {}),
     attempts: numberField(input.attempts, '尝试次数'), elapsedMs: numberField(input.elapsedMs, '耗时'),
     acceptedAt: numberField(input.acceptedAt, '成功时间'),
     ...(config.showdocPushUrl ? { showdocUrl: config.showdocPushUrl } :
@@ -268,7 +273,9 @@ export async function startServer({
     try {
       const text = [
         `任务已接入：${name}`, `${payload.channel.toUpperCase()} · ${payload.model}`,
-        `Key 尾号：${tail}`, `尝试：${payload.attempts} 次`,
+        `Key 尾号：${tail}`,
+        ...(payload.sessionId ? [`会话 ID：${plainText(payload.sessionId)}`] : []),
+        `尝试：${payload.attempts} 次`,
         `耗时：${Math.round(payload.elapsedMs / 1000)} 秒`,
       ].join('\n');
       const showdoc = Boolean(payload.showdocUrl), serverchan = Boolean(payload.sendKey);

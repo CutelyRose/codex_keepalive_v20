@@ -1,7 +1,7 @@
 import { DEFAULT_SETTINGS, LIMITS, STORAGE_KEYS } from './constants';
-import type { AppSettings, Task, TaskEvent, TaskStatus, NotificationStatus } from './types';
+import type { AppSettings, SessionRotationState, SingleKeyTaskConfig, Task, TaskEvent, TaskStatus, NotificationStatus } from './types';
 import { clampSetting, truncateUtf8 } from './utils';
-import { notificationConfigured, validateNotificationSettings, validateTaskConfig } from './task-config';
+import { isRotateTaskConfig, notificationConfigured, validateNotificationSettings, validateSingleTaskConfig } from './task-config';
 
 const TASK_STATUSES = new Set<TaskStatus>([
   'running', 'requesting', 'waiting', 'keepalive', 'paused', 'accepted-streaming',
@@ -39,13 +39,18 @@ export function loadTasks(storage: Storage = localStorage): Task[] {
       typeof value.startedAt !== 'number' || !Number.isFinite(value.startedAt) ||
       typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)
     ) return [];
-    try { config = validateTaskConfig(config); }
+    try { config = validateSingleTaskConfig(config as SingleKeyTaskConfig); }
     catch { return []; }
+    const rotation = isRotateTaskConfig(config)
+      ? normalizeRotationState(value.rotation, value.healthy)
+      : undefined;
     const events = Array.isArray(value.events)
       ? value.events.filter(validTaskEvent).slice(-200).map((event) => ({ ...event }))
       : [];
+    const { rotation: _ignoredRotation, ...rest } = value;
     return [{
-      ...value,
+      ...rest,
+      ...(rotation ? { rotation } : {}),
       id: value.id,
       notificationConfigured: notificationConfigured(config),
       config,
@@ -67,6 +72,26 @@ export function loadTasks(storage: Storage = localStorage): Task[] {
 
 export function saveTasks(tasks: Task[], storage: Storage = localStorage): void {
   storage.setItem(STORAGE_KEYS.tasks, JSON.stringify(tasks));
+}
+
+function normalizeRotationState(raw: unknown, healthy: boolean): SessionRotationState {
+  if (!raw || typeof raw !== 'object') {
+    return { phase: healthy ? 'keeping' : 'squeezing', rotations: 0 };
+  }
+  const record = raw as Partial<SessionRotationState>;
+  const phase = record.phase === 'keeping' || record.phase === 'recovering' || record.phase === 'squeezing'
+    ? record.phase
+    : healthy ? 'keeping' : 'squeezing';
+  const rotations = typeof record.rotations === 'number' && Number.isSafeInteger(record.rotations) && record.rotations >= 0
+    ? record.rotations
+    : 0;
+  return {
+    phase,
+    rotations,
+    ...(typeof record.recoveryDeadline === 'number' && Number.isFinite(record.recoveryDeadline) ? { recoveryDeadline: record.recoveryDeadline } : {}),
+    ...(typeof record.retryAfterAt === 'number' && Number.isFinite(record.retryAfterAt) ? { retryAfterAt: record.retryAfterAt } : {}),
+    ...(typeof record.notifiedSessionId === 'string' && record.notifiedSessionId ? { notifiedSessionId: record.notifiedSessionId } : {}),
+  };
 }
 
 function validTaskEvent(value: unknown): value is TaskEvent {

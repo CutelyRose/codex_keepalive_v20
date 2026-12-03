@@ -50,13 +50,20 @@ export interface TaskConfig extends NotificationSettings {
   /** UUID used for every request of the task, e.g. the ID after `codex resume`; generated when omitted. */
   sessionId?: string;
 }
+export type SessionRotateTaskConfig = Omit<TaskConfig, 'maxAttempts' | 'keepalive'> & {
+  rotateSession: true;
+  keepalive: true;
+  /** Seconds the current session retries after a drop before rotating to a new UUID; defaults to 15. */
+  recoverySeconds?: number;
+};
+export type SingleKeyTaskConfig = TaskConfig | SessionRotateTaskConfig;
 export type PoolTaskConfig = Omit<TaskConfig, 'keyId' | 'baseUrl' | 'maxAttempts' | 'keepalive' | 'sessionId'> & {
   keyIds: string[];
   keepalive: true;
   /** Seconds the dropped leader retries alone before the whole pool races; defaults to 15. */
   recoverySeconds?: number;
 };
-export type ManagedTaskConfig = TaskConfig | PoolTaskConfig;
+export type ManagedTaskConfig = SingleKeyTaskConfig | PoolTaskConfig;
 export interface PoolMember {
   keyId: string;
   alias: string;
@@ -77,6 +84,13 @@ export interface PoolState {
   races: number;
   members: PoolMember[];
 }
+export interface SessionRotationState {
+  phase: 'squeezing' | 'keeping' | 'recovering';
+  rotations: number;
+  recoveryDeadline?: number;
+  retryAfterAt?: number;
+  notifiedSessionId?: string;
+}
 export interface TaskEvent {
   id: string;
   at: number;
@@ -85,11 +99,12 @@ export interface TaskEvent {
   detail: string;
   tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 }
-export interface Task<C extends ManagedTaskConfig = TaskConfig> {
+export interface Task<C extends ManagedTaskConfig = SingleKeyTaskConfig> {
   id: string;
   scheduler: Scheduler;
   config: C;
   pool?: PoolState;
+  rotation?: SessionRotationState;
   status: TaskStatus;
   attemptsMade: number;
   probeAttempts: number;
@@ -125,6 +140,7 @@ export interface NotificationPayload {
   channel: Channel;
   model: string;
   keyTail: string;
+  sessionId?: string;
   attempts: number;
   elapsedMs: number;
   acceptedAt: number;

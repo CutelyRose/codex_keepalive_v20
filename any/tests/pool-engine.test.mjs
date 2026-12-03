@@ -12,7 +12,9 @@ function upstream() {
   const fetchImpl = (url, init) => new Promise((resolve, reject) => {
     let stream;
     const call = {
-      token: init.headers.get('authorization').slice(7), aborted: false,
+      token: init.headers.get('authorization').slice(7),
+      sessionId: init.headers.get('session-id'),
+      aborted: false,
       accept() {
         resolve(new Response(new ReadableStream({ start(controller) { stream = controller; } }), { headers: { 'Content-Type': 'text/event-stream' } }));
         stream.enqueue(encoder.encode('event: response.created\ndata: {"type":"response.created"}\n\n'));
@@ -255,4 +257,168 @@ test('server rounds share eight slots; queued tasks start when a slot frees', as
   assert.equal(tasks[0].status, 'accepted-completed');
   assert.equal(server.calls.length, 9);
   assert.equal(server.calls[8].token, 'sk-key-8');
+});
+
+test('session-rotate task retries initial squeeze, recovers in buffer, rotates Session-Id after deadline and notifies new session', async t => {
+  const { engine, server, notices, tick } = setup(t);
+  const initialSession = '01a1a51b-955a-71e3-ba60-e43acd89d559';
+  const task = engine.create({
+    name: 'Rotate test', channel: 'gpt', keyId: 'key-0', baseUrl: 'http://127.0.0.1:1',
+    model: 'gpt-test', prompt: 'OK', rotateSession: true, keepalive: true, sessionId: initialSession.toUpperCase(),
+    concurrency: 2, intervalSeconds: 0.5, timeoutSeconds: 120, keepaliveMinSeconds: 1, keepaliveMaxSeconds: 1,
+    recoverySeconds: 15, oneMillion: false, telegramChatId: '', telegramBotToken: '',
+    showdocPushUrl: 'https://push.showdoc.com.cn/server/api/push/rotate-test',
+  });
+  t.mock.timers.tick(0); await settle();
+  // Initial squeeze fails multiple rounds: keeps initial Session-Id and never hits a maxAttempts cap.
+  for (let round = 0; round < 3; round++) {
+    const open = server.open();
+    assert.equal(open.length, 2);
+    assert.ok(open.every(call => call.sessionId === initialSession));
+    open.forEach(call => call.fail(429)); await settle();
+    await tick(500);
+  }
+  assert.equal(task.rotation.phase, 'squeezing');
+  assert.equal(task.rotation.rotations, 0);
+  assert.equal(task.sessionId, initialSession);
+
+  // First squeeze succeeds: sibling lane aborted, keeping phase entered, initial session notified.
+  const firstWin = server.open();
+  firstWin[0].accept(); await settle();
+  assert.equal(firstWin[1].aborted, true);
+  assert.equal(task.rotation.phase, 'keeping');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].sessionId, initialSession);
+  firstWin[0].end(); await settle();
+  assert.equal(task.status, 'keepalive');
+
+  // Keepalive fails once, enters 15s recovery buffer, recovers at 14.9s on same Session-Id without re-notifying.
+  await tick(1000);
+  assert.equal(server.open().length, 1);
+  server.open()[0].fail(503); await settle();
+  const firstDeadline = task.rotation.recoveryDeadline;
+  assert.equal(task.rotation.phase, 'recovering');
+  assert.equal(firstDeadline, Date.now() + 15_000);
+  await tick(500);
+  server.open().forEach(call => call.fail(503)); await settle();
+  assert.equal(task.rotation.recoveryDeadline, firstDeadline, 'subsequent failures extended deadline');
+  assert.equal(engine.retryNow(task.id), true);
+  t.mock.timers.tick(0); await settle();
+  assert.equal(task.rotation.recoveryDeadline, firstDeadline, 'retryNow extended deadline');
+  server.open().forEach(call => call.fail(503)); await settle();
+  await tick(firstDeadline - 100 - Date.now());
+  server.open()[0].accept(); await settle();
+  assert.equal(task.rotation.phase, 'keeping');
+  assert.equal(task.rotation.recoveryDeadline, undefined);
+  assert.equal(task.sessionId, initialSession);
+  assert.equal(notices.length, 1, 'same-session recovery within cooldown sent duplicate notice');
+  server.open()[0].end(); await settle();
+
+  // Stream interruption starts recovery; hung probe is preempted at 15s and rotated to a brand new Session-Id.
+  await tick(1000);
+  server.open()[0].accept(); await settle();
+  server.open()[0].cut(); await settle();
+  assert.equal(task.rotation.phase, 'recovering');
+  const secondDeadline = task.rotation.recoveryDeadline;
+  await tick(500);
+  const hung = server.open();
+  assert.equal(hung.length, 2);
+  await tick(secondDeadline - Date.now());
+  assert.ok(hung.every(call => call.aborted), 'deadline did not abort hung old-session probes');
+  assert.equal(task.rotation.phase, 'squeezing');
+  assert.equal(task.rotation.rotations, 1);
+  assert.notEqual(task.sessionId, initialSession);
+  const rotatedSession = task.sessionId;
+  const newRace = server.open();
+  assert.equal(newRace.length, 2);
+  assert.ok(newRace.every(call => call.sessionId === rotatedSession));
+
+  // Squeezing in with the new Session-Id notifies immediately despite <300s since previous session.
+  newRace[0].accept(); await settle();
+  assert.equal(task.rotation.phase, 'keeping');
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].sessionId, rotatedSession);
+  newRace[0].end(); await settle();
+
+  // Permanent error stops retrying.
+  await tick(1000);
+  server.open()[0].fail(401, {}, '{"error":{"message":"invalid_api_key"}}'); await settle();
+  assert.equal(task.status, 'exhausted');
+  assert.equal(task.stopReason, 'permanent-error');
+});
+
+test('session-rotate task handles exact deadline ties, Retry-After, pause/resume and server restart', async t => {
+  const { engine, server, tick } = setup(t);
+  const task = engine.create({
+    name: 'Rotate lifecycle', channel: 'gpt', keyId: 'key-0', baseUrl: 'http://127.0.0.1:1',
+    model: 'gpt-test', prompt: 'OK', rotateSession: true, keepalive: true,
+    concurrency: 1, intervalSeconds: 0.5, timeoutSeconds: 120, keepaliveMinSeconds: 1, keepaliveMaxSeconds: 1,
+    recoverySeconds: 10, oneMillion: false, telegramChatId: '', telegramBotToken: '',
+  });
+  t.mock.timers.tick(0); await settle();
+  const firstSession = task.sessionId;
+  server.open()[0].accept(); await settle();
+  server.open()[0].end(); await settle();
+  await tick(1000);
+  // Keepalive fails with Retry-After: 25s (> 10s recovery window).
+  server.open()[0].fail(429, { 'Retry-After': '25' }); await settle();
+  assert.equal(task.rotation.phase, 'recovering');
+  await tick(10_000);
+  assert.equal(task.rotation.phase, 'squeezing');
+  assert.equal(task.rotation.rotations, 1);
+  assert.notEqual(task.sessionId, firstSession);
+  // New session still respects the key's remaining 15s Retry-After.
+  assert.equal(server.open().length, 0);
+  await tick(15_000);
+  assert.equal(server.open().length, 1);
+  const secondSession = task.sessionId;
+  server.open()[0].accept(); await settle();
+  server.open()[0].end(); await settle();
+
+  // Exact deadline tie rejects late old-session success.
+  await tick(1000);
+  server.open()[0].fail(503); await settle();
+  const tieDeadline = task.rotation.recoveryDeadline;
+  await tick(500);
+  const tieAttempt = server.open()[0];
+  tieAttempt.accept();
+  t.mock.timers.setTime(tieDeadline);
+  await settle();
+  assert.equal(task.rotation.phase, 'squeezing');
+  assert.equal(task.rotation.rotations, 2);
+  assert.notEqual(task.sessionId, secondSession);
+
+  // Pause & resume gives a keeping/recovering task a fresh recovery window, and restoreServer handles all phases.
+  t.mock.timers.tick(0); await settle();
+  server.open()[0].accept(); await settle();
+  server.open()[0].end(); await settle();
+  assert.equal(engine.pause(task.id), true);
+  assert.equal(task.rotation.recoveryDeadline, undefined);
+  assert.equal(engine.resume(task.id), true);
+  assert.equal(task.rotation.phase, 'recovering');
+  assert.equal(task.rotation.recoveryDeadline, Date.now() + 10_000);
+
+  const clone = (id, patchTask, patchRotation) => JSON.parse(JSON.stringify({
+    ...task, id: `${task.id}-${id}`, ...patchTask, rotation: { ...task.rotation, ...patchRotation },
+  }));
+  const kept = clone('kept', { status: 'waiting', healthy: false }, { phase: 'recovering', recoveryDeadline: Date.now() + 4000 });
+  const expired = clone('expired', { status: 'waiting', healthy: false }, { phase: 'recovering', recoveryDeadline: Date.now() - 100 });
+  const keeping = clone('keeping', { status: 'keepalive', healthy: true }, { phase: 'keeping', recoveryDeadline: undefined });
+  const paused = clone('paused', { status: 'paused', healthy: false }, { phase: 'recovering', recoveryDeadline: undefined });
+  engine.dispose();
+
+  const nextUpstream = upstream();
+  const restored = new ServerTaskEngine({ getKey: id => `sk-${id}`, fetchImpl: nextUpstream.fetchImpl,
+    notificationClient: { enqueue: async () => ({ id: 'n', status: 'sent', attempts: 1 }), get: async () => ({ id: 'n', status: 'sent', attempts: 1 }) } });
+  t.after(() => restored.dispose());
+  restored.restoreServer([kept, expired, keeping, paused]);
+  t.mock.timers.tick(0); await settle();
+  assert.equal(restored.get(kept.id).rotation.recoveryDeadline, Date.now() + 4000);
+  assert.equal(restored.get(kept.id).sessionId, task.sessionId);
+  assert.equal(restored.get(expired.id).rotation.phase, 'squeezing');
+  assert.notEqual(restored.get(expired.id).sessionId, task.sessionId);
+  assert.equal(restored.get(keeping.id).rotation.phase, 'recovering');
+  assert.equal(restored.get(keeping.id).rotation.recoveryDeadline, Date.now() + 10_000);
+  assert.equal(restored.get(paused.id).status, 'paused');
+  assert.equal(nextUpstream.open().length, 3);
 });

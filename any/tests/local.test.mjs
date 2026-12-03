@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
 import { startServer } from '../server.mjs';
-import { serverchanEndpoint, validateTaskConfig, validatePoolTaskConfig } from '../dist/server-core.mjs';
+import { serverchanEndpoint, validateTaskConfig, validateRotateTaskConfig, validatePoolTaskConfig } from '../dist/server-core.mjs';
 
 const directory = await mkdtemp(join(tmpdir(), 'anyrouter-check-'));
 after(async () => {
@@ -148,6 +148,12 @@ test('large probe and concurrency settings persist without fixed caps', () => {
   }
   const { keyId, baseUrl, maxAttempts, ...shared } = config;
   assert.throws(() => validatePoolTaskConfig({ ...shared, keyIds: ['a', 'b'], keepalive: true, sessionId: '01a1a51b-955a-71e3-ba60-e43acd89d559' }), /会话 ID/);
+  const rotate = validateRotateTaskConfig({ ...shared, keyId, baseUrl, rotateSession: true, keepalive: true, sessionId: ' 01A1A51B-955A-71E3-BA60-E43ACD89D559 ' });
+  assert.equal(rotate.recoverySeconds, 15);
+  assert.equal(rotate.sessionId, '01a1a51b-955a-71e3-ba60-e43acd89d559');
+  assert.throws(() => validateRotateTaskConfig({ ...rotate, maxAttempts: 10 }), /探活次数上限/);
+  assert.throws(() => validateRotateTaskConfig({ ...rotate, keepalive: false }), /自动保活/);
+  assert.throws(() => validateRotateTaskConfig({ ...rotate, recoverySeconds: 0 }), /recoverySeconds/);
 });
 
 test('browser engine sends direct GPT/Claude traffic, runs configured concurrency and cancels losing streams', async t => {
@@ -732,7 +738,7 @@ test('ShowDoc delivers from both schedulers, restores retries and protects push 
   await until(() => local.notificationStatus === 'sent', 'browser did not send ShowDoc');
   await until(async () => (await tasks()).some(task => task.id === remote.id && task.notificationStatus === 'sent'), 'server did not send ShowDoc');
   assert.equal(messages.length, 2);
-  assert.ok(messages.every(message => message.title.startsWith('任务已接入：') && message.content.includes('Key 尾号：only')));
+  assert.ok(messages.every(message => message.title.startsWith('任务已接入：') && message.content.includes('Key 尾号：only') && message.content.includes('会话 ID：')));
   assert.equal(JSON.stringify(messages).includes(showdocUrl), false);
   const payload = { taskId: 'showdoc-retry', taskName: 'Retry restart', channel: 'gpt', model: 'gpt-notice', keyTail: 'test',
     attempts: 1, elapsedMs: 1, acceptedAt: clock, showdocUrl };
@@ -974,4 +980,81 @@ test('stream progress batches storage writes while success, pagehide and pause p
   assert.equal(storedTask().events.length, task.events.length);
   await store.engine.pause(task.id);
   assert.equal(storedTask().status, 'paused');
+});
+
+test('both schedulers rotate Session-Id after recovery timeout, persist state and push new session notifications', async t => {
+  const kickedSessions = new Set(), seenSessions = [], notices = [];
+  const showdocUrl = 'https://push.showdoc.com.cn/server/api/push/rotate-integration';
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (req.url === '/server/api/push/rotate-integration') {
+      notices.push(Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8'))));
+      res.setHeader('Content-Type', 'application/json');
+      res.end('{"error_code":0,"data":{}}');
+      return;
+    }
+    const sessionId = req.headers['session-id'];
+    seenSessions.push(sessionId);
+    if (kickedSessions.has(sessionId)) {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end('{"error":{"code":"session_concurrency_limit","message":"kicked"}}');
+      return;
+    }
+    kickedSessions.add(sessionId);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end('event: response.created\ndata: {"type":"response.created"}\n\ndata: [DONE]\n\n');
+  });
+  await new Promise(done => upstream.listen(0, '127.0.0.1', done));
+  const baseUrl = `http://127.0.0.1:${upstream.address().port}`;
+  const app = await startServer({ port: 0, dbPath: join(directory, 'rotate-http', 'notifications.sqlite'), showdocBaseUrl: baseUrl });
+  const browser = new LiveTaskEngine({ getKey: () => 'sk-rotate-test-only' });
+  t.after(async () => {
+    browser.dispose(); await app.close(); upstream.closeAllConnections();
+    await new Promise(done => upstream.close(done));
+  });
+
+  const initialBrowserSession = '01a1a51b-955a-71e3-ba60-0000000000aa';
+  const local = browser.create({
+    name: 'Browser rotate', channel: 'gpt', keyId: 'local', baseUrl, model: 'gpt-rotate', prompt: 'OK',
+    rotateSession: true, keepalive: true, sessionId: initialBrowserSession, recoverySeconds: 1,
+    concurrency: 1, intervalSeconds: 0.5, timeoutSeconds: 30, keepaliveMinSeconds: 0.5, keepaliveMaxSeconds: 0.5,
+    telegramChatId: '', telegramBotToken: '', oneMillion: false,
+  });
+  await until(() => local.rotation.rotations >= 1 && local.successes >= 2, 'browser rotate task did not switch to a new session');
+  assert.notEqual(local.sessionId, initialBrowserSession);
+  const data = new Map();
+  const storage = { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) };
+  saveTasks(browser.list(), storage);
+  const loaded = loadTasks(storage);
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].config.rotateSession, true);
+  assert.equal(loaded[0].rotation.rotations, local.rotation.rotations);
+  browser.pause(local.id);
+
+  await saveKey(app, { id: 'rot', alias: 'Rotate', value: 'sk-rotate-test-only', baseUrl });
+  const initialServerSession = '01a1a51b-955a-71e3-ba60-0000000000bb';
+  const createRes = await fetch(`${app.url}/api/tasks`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      config: {
+        name: 'Server rotate', channel: 'gpt', keyId: 'rot', baseUrl, model: 'gpt-rotate', prompt: 'OK',
+        rotateSession: true, keepalive: true, sessionId: initialServerSession, recoverySeconds: 1,
+        concurrency: 1, intervalSeconds: 0.5, timeoutSeconds: 30, keepaliveMinSeconds: 0.5, keepaliveMaxSeconds: 0.5,
+        telegramChatId: '', telegramBotToken: '', showdocPushUrl: showdocUrl, oneMillion: false,
+      },
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  const rotated = await until(async () => {
+    const list = await (await fetch(`${app.url}/api/tasks`)).json();
+    const row = list.find(item => item.id === created.id);
+    return row && row.rotation.rotations >= 1 && row.successes >= 2 && row;
+  }, 'server rotate task did not rotate and squeeze back in');
+  assert.notEqual(rotated.sessionId, initialServerSession);
+  await until(() => notices.length >= 2, 'rotated server session did not push a new ShowDoc notification');
+  assert.ok(notices[0].content.includes(`会话 ID：${initialServerSession}`));
+  assert.ok(notices.some(item => item.content.includes(`会话 ID：${rotated.sessionId}`)));
+  await fetch(`${app.url}/api/tasks/${created.id}/cancel`, { method: 'POST' });
 });

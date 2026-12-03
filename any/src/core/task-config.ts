@@ -1,6 +1,6 @@
 import { DEFAULT_RECOVERY_SECONDS, LIMITS, MODEL_ID_PATTERN } from './constants';
 import { normalizeApiBaseUrl } from './api-url';
-import type { ManagedTaskConfig, NotificationSettings, PoolTaskConfig, TaskConfig } from './types';
+import type { ManagedTaskConfig, NotificationSettings, PoolTaskConfig, SessionRotateTaskConfig, SingleKeyTaskConfig, TaskConfig } from './types';
 
 export function showdocEndpoint(pushUrl: string): string {
   if (!/^https:\/\/push\.showdoc\.com\.cn\/server\/api\/push\/[A-Za-z0-9_-]+$/.test(pushUrl)) {
@@ -75,16 +75,57 @@ function validateCommon<T extends ManagedTaskConfig>(input: T): T {
   };
 }
 
-export function validateTaskConfig(input: TaskConfig): TaskConfig {
-  const { sessionId, ...config } = validateCommon(input);
-  if ('keyIds' in config) throw new Error('Key 池只能通过服务端池任务运行');
-  if (!Number.isSafeInteger(config.maxAttempts) || config.maxAttempts < 1) throw new Error('maxAttempts 超出范围');
+function normalizeSessionId(sessionId: unknown): string | undefined {
   const session = sessionId === undefined ? '' : String(sessionId).trim().toLowerCase();
   if (session && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(session)) {
     throw new Error('会话 ID 须为 UUID，例如 codex resume 后面的 ID');
   }
+  return session || undefined;
+}
+
+function validateRecoverySeconds(value: number | undefined): number {
+  const recoverySeconds = value ?? DEFAULT_RECOVERY_SECONDS;
+  const { min, max } = LIMITS.recoverySeconds;
+  if (!Number.isFinite(recoverySeconds) || recoverySeconds < min || recoverySeconds > max) {
+    throw new Error('recoverySeconds 超出范围');
+  }
+  return recoverySeconds;
+}
+
+export function isRotateTaskConfig(input: unknown): input is SessionRotateTaskConfig {
+  return Boolean(input && typeof input === 'object' && 'rotateSession' in input && (input as { rotateSession?: unknown }).rotateSession === true);
+}
+
+export function validateTaskConfig(input: TaskConfig): TaskConfig {
+  const { sessionId, ...config } = validateCommon(input);
+  if ('keyIds' in config) throw new Error('Key 池只能通过服务端池任务运行');
+  if ('rotateSession' in config) throw new Error('换会话任务请使用换会话配置校验');
+  if (!Number.isSafeInteger(config.maxAttempts) || config.maxAttempts < 1) throw new Error('maxAttempts 超出范围');
+  const session = normalizeSessionId(sessionId);
   return { ...config, keyId: text(config.keyId, 'Key ID', 100), baseUrl: normalizeApiBaseUrl(config.baseUrl),
     ...(session ? { sessionId: session } : {}) };
+}
+
+export function validateRotateTaskConfig(input: SessionRotateTaskConfig): SessionRotateTaskConfig {
+  const { sessionId, ...config } = validateCommon(input);
+  if ('keyIds' in config) throw new Error('Key 池只能通过服务端池任务运行');
+  if ('maxAttempts' in config) throw new Error('换会话任务不接受探活次数上限');
+  if (config.rotateSession !== true || !config.keepalive) throw new Error('换会话任务必须开启自动保活');
+  const session = normalizeSessionId(sessionId);
+  const recoverySeconds = validateRecoverySeconds(config.recoverySeconds);
+  return {
+    ...config,
+    keyId: text(config.keyId, 'Key ID', 100),
+    baseUrl: normalizeApiBaseUrl(config.baseUrl),
+    rotateSession: true,
+    keepalive: true,
+    recoverySeconds,
+    ...(session ? { sessionId: session } : {}),
+  };
+}
+
+export function validateSingleTaskConfig(input: SingleKeyTaskConfig): SingleKeyTaskConfig {
+  return isRotateTaskConfig(input) ? validateRotateTaskConfig(input) : validateTaskConfig(input);
 }
 
 export function validatePoolTaskConfig(input: PoolTaskConfig): PoolTaskConfig {
@@ -93,11 +134,9 @@ export function validatePoolTaskConfig(input: PoolTaskConfig): PoolTaskConfig {
   const keyIds = config.keyIds.map(id => text(id, 'Key ID', 100));
   if (new Set(keyIds).size !== keyIds.length) throw new Error('Key 池不能包含重复成员');
   if (!config.keepalive) throw new Error('Key 池必须开启保活');
-  if ('keyId' in config || 'baseUrl' in config || 'maxAttempts' in config || 'sessionId' in config) {
+  if ('keyId' in config || 'baseUrl' in config || 'maxAttempts' in config || 'sessionId' in config || 'rotateSession' in config) {
     throw new Error('Key 池不接受单 Key 地址、探活次数上限或指定会话 ID');
   }
-  const recoverySeconds = config.recoverySeconds ?? DEFAULT_RECOVERY_SECONDS;
-  const { min, max } = LIMITS.recoverySeconds;
-  if (!Number.isFinite(recoverySeconds) || recoverySeconds < min || recoverySeconds > max) throw new Error('recoverySeconds 超出范围');
+  const recoverySeconds = validateRecoverySeconds(config.recoverySeconds);
   return { ...config, keyIds, keepalive: true, recoverySeconds };
 }

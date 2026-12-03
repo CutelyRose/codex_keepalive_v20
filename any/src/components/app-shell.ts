@@ -33,10 +33,11 @@ import {
 } from '../core/utils';
 
 type Page = 'overview' | 'keys' | 'create' | 'tasks' | 'settings';
+type TaskKind = 'single' | 'rotate' | 'pool';
 type NotificationProvider = 'showdoc' | 'serverchan' | 'telegram';
 
 interface TaskDraft extends NotificationSettings {
-  pool: boolean;
+  kind: TaskKind;
   keyIds: string[];
   keyQuery: string;
   notificationProvider: NotificationProvider;
@@ -136,6 +137,22 @@ function taskStatusMeta(task: Task): { label: string; tone: string; description:
     if (task.pool.phase === 'recovering') return { label: '单号恢复', tone: 'amber', description: `${member?.alias ?? '原保活号'} · ${('recoverySeconds' in task.config ? task.config.recoverySeconds : undefined) ?? DEFAULT_RECOVERY_SECONDS} 秒内独自重试` };
     if (task.pool.phase === 'keeping') return { label: '单号保活', tone: 'green', description: `${member?.alias ?? ''} · 尾号 ${member?.keyTail ?? ''}` };
     return { label: '全池挤入', tone: 'blue', description: `${task.pool.members.filter(item => !item.disabled).length} 个可用 Key 持续竞争` };
+  }
+  if (task.rotation && isTaskActive(task)) {
+    const seconds = ('recoverySeconds' in task.config ? task.config.recoverySeconds : undefined) ?? DEFAULT_RECOVERY_SECONDS;
+    if (task.rotation.phase === 'recovering') return { label: '原会话恢复', tone: 'amber', description: `${seconds} 秒内重试原会话，超时换新` };
+    if (task.rotation.phase === 'keeping') {
+      return {
+        label: task.status === 'requesting' ? '保活请求中' : '保活中',
+        tone: 'green',
+        description: `当前会话保活 · 已换 ${task.rotation.rotations} 次`,
+      };
+    }
+    return {
+      label: task.rotation.rotations ? '新会话挤入' : '会话挤入中',
+      tone: 'blue',
+      description: `持续重试 · 已换 ${task.rotation.rotations} 次`,
+    };
   }
   if (task.status === 'requesting' && task.healthy) return { label: '保活请求中', tone: 'green', description: '正在确认连接可用' };
   return task.stopReason === 'permanent-error'
@@ -500,7 +517,7 @@ export class AppShell extends HTMLElement {
   }
 
   private draftModels(): string[] {
-    const keys = this.taskDraft.pool
+    const keys = this.taskDraft.kind === 'pool'
       ? this.store.keys.filter(key => this.taskDraft.keyIds.includes(key.id))
       : this.store.keys.filter(key => key.id === this.taskDraft.keyId);
     if (!keys.length) return [];
@@ -509,7 +526,7 @@ export class AppShell extends HTMLElement {
 
   private concurrencySummary(): string {
     const count = this.taskDraft.concurrency || 0;
-    return this.taskDraft.pool ? `${this.taskDraft.keyIds.length} × ${count} = ${this.taskDraft.keyIds.length * count} 个请求` : `${count} 线程`;
+    return this.taskDraft.kind === 'pool' ? `${this.taskDraft.keyIds.length} × ${count} = ${this.taskDraft.keyIds.length * count} 个请求` : `${count} 线程`;
   }
 
   private poolKeyMarkup(): string {
@@ -534,7 +551,9 @@ export class AppShell extends HTMLElement {
     this.ensureDraft();
     const key = this.store.keys.find((item) => item.id === this.taskDraft.keyId);
     const channelModels = this.draftModels();
-    const pool = this.taskDraft.pool;
+    const kind = this.taskDraft.kind;
+    const pool = kind === 'pool';
+    const rotate = kind === 'rotate';
     const hasReadyKey = this.store.keys.some((item) => item.authStatus === 'ready');
     if (!hasReadyKey) {
       return `
@@ -551,7 +570,7 @@ export class AppShell extends HTMLElement {
         <div class="form-main">
           <section class="surface form-section" aria-labelledby="channel-heading">
             <div class="form-section-head"><span class="step-number">01</span><div><h2 id="channel-heading">选择请求通道</h2><p>GPT 使用 Responses API，Claude Code 使用 Messages API。</p></div></div>
-            <label class="field"><span>任务类型</span><select name="taskKind"><option value="single" ${!pool ? 'selected' : ''}>普通任务</option><option value="pool" ${pool ? 'selected' : ''}>Key 池任务</option></select></label>
+            <label class="field"><span>任务类型</span><select name="taskKind"><option value="single" ${kind === 'single' ? 'selected' : ''}>普通任务</option><option value="rotate" ${rotate ? 'selected' : ''}>换会话保活任务</option><option value="pool" ${pool ? 'selected' : ''}>Key 池任务</option></select></label>
             ${pool ? '<input type="hidden" name="scheduler" value="server"><p class="field-help">服务端后台运行，关闭网页继续。全池竞争，只保留一个保活号。</p>' : `<label class="field scheduler-field"><span>调度端</span><select name="scheduler" aria-label="任务调度端">${(['browser', 'server', 'both'] as const).map(mode => `<option value="${mode}" ${this.taskDraft.scheduler === mode ? 'selected' : ''}>${mode === 'browser' ? '浏览器调度' : mode === 'server' ? '服务端调度' : '双端同时调度'}</option>`).join('')}</select><small>双端会各创建一个独立任务，使用同一份参数，分别发起请求和计费。</small></label>`}
             <div class="channel-selector" role="radiogroup" aria-label="请求通道">
               ${channelOption('gpt', 'GPT 通用', 'Responses API', 'response.created', this.taskDraft.channel)}
@@ -580,19 +599,19 @@ export class AppShell extends HTMLElement {
             <div class="form-section-head"><span class="step-number">03</span><div><h2 id="probe-heading">探针与重试策略</h2><p>每一轮可并行发起多个探针，先挤入者结束该轮，其余线程立即停止。</p></div></div>
             <label class="field"><span>任务名称</span><input name="name" value="${escapeHtml(this.taskDraft.name)}" maxlength="60" required /></label>
             <label class="field"><span>探针提示词</span><textarea name="prompt" rows="3" maxlength="1000" required>${escapeHtml(this.taskDraft.prompt)}</textarea><small>默认只要求返回 OK，以降低探针开销。</small></label>
-            ${pool ? '' : `<label class="field"><span>会话 ID（可选）</span><input name="sessionId" value="${escapeHtml(this.taskDraft.sessionId)}" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" placeholder="留空自动生成，例如 codex resume 后面的 ID" spellcheck="false" autocomplete="off" /><small>任务的所有请求都使用这个会话；双端调度时两个任务共用。</small></label>`}
+            ${pool ? '' : `<label class="field"><span>${rotate ? '初始会话 ID（可选）' : '会话 ID（可选）'}</span><input name="sessionId" value="${escapeHtml(this.taskDraft.sessionId)}" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" placeholder="留空自动生成，例如 codex resume 后面的 ID" spellcheck="false" autocomplete="off" /><small>${rotate ? '首次挤入使用该会话（留空自动生成）；掉线且恢复超时后自动换新 UUID。' : '任务的所有请求都使用这个会话；双端调度时两个任务共用。'}</small></label>`}
             <div class="field-grid two-cols">
-              ${pool ? '<p class="field-help">持续重试，直到成功或手动停止。</p>' : numberField('maxAttempts', '每轮探活上限', this.taskDraft.maxAttempts, LIMITS.attempts.min, undefined, 1, '次')}
+              ${pool || rotate ? '<p class="field-help">持续重试，直到成功或手动停止。</p>' : numberField('maxAttempts', '每轮探活上限', this.taskDraft.maxAttempts, LIMITS.attempts.min, undefined, 1, '次')}
               ${numberField('concurrency', pool ? '每个 Key 的探活并发' : '并发线程', this.taskDraft.concurrency, LIMITS.concurrency.min, undefined, 1, '线程')}
               ${numberField('intervalSeconds', '请求间隔', this.taskDraft.intervalSeconds, LIMITS.intervalSeconds.min, LIMITS.intervalSeconds.max, 0.5, '秒')}
               ${numberField('timeoutSeconds', '首事件超时', this.taskDraft.timeoutSeconds, LIMITS.timeoutSeconds.min, LIMITS.timeoutSeconds.max, 1, '秒')}
             </div>
-            <p class="field-help">${pool ? '首个成功 Key 独自保活；失败或异常断流后在下方“单号恢复时长”内独自重试，超时全池再挤。' : '探活按实际并发请求计数；成功后重置探活预算。保活每次发送一个请求，失败后按探活策略恢复。'}</p>
-            ${pool ? '<input type="hidden" name="keepalive" value="on">' : `<label class="switch-row"><span class="switch-control"><input type="checkbox" name="keepalive" ${this.taskDraft.keepalive ? 'checked' : ''} /><span class="switch-ui" aria-hidden="true"></span></span><span><strong>成功后自动保活</strong><small>关闭后，任务在首次成功时结束。</small></span></label>`}
+            <p class="field-help">${pool ? '首个成功 Key 独自保活；失败或异常断流后在下方“单号恢复时长”内独自重试，超时全池再挤。' : rotate ? '挤入后持续保活；保活失败或异常断流后先在“原会话恢复时长”内重试原 Session-Id，超时自动换新 Session-Id 重新挤占。' : '探活按实际并发请求计数；成功后重置探活预算。保活每次发送一个请求，失败后按探活策略恢复。'}</p>
+            ${pool || rotate ? '<input type="hidden" name="keepalive" value="on">' : `<label class="switch-row"><span class="switch-control"><input type="checkbox" name="keepalive" ${this.taskDraft.keepalive ? 'checked' : ''} /><span class="switch-ui" aria-hidden="true"></span></span><span><strong>成功后自动保活</strong><small>关闭后，任务在首次成功时结束。</small></span></label>`}
             <div class="field-grid two-cols">
               ${numberField('keepaliveMinSeconds', '保活最短间隔', this.taskDraft.keepaliveMinSeconds, LIMITS.keepaliveMinSeconds.min, LIMITS.keepaliveMinSeconds.max, 0.5, '秒')}
               ${numberField('keepaliveMaxSeconds', '保活最长间隔', this.taskDraft.keepaliveMaxSeconds, LIMITS.keepaliveMaxSeconds.min, LIMITS.keepaliveMaxSeconds.max, 0.5, '秒')}
-              ${pool ? numberField('recoverySeconds', '单号恢复时长', this.taskDraft.recoverySeconds, LIMITS.recoverySeconds.min, LIMITS.recoverySeconds.max, 1, '秒') : ''}
+              ${pool || rotate ? numberField('recoverySeconds', pool ? '单号恢复时长' : '原会话恢复时长', this.taskDraft.recoverySeconds, LIMITS.recoverySeconds.min, LIMITS.recoverySeconds.max, 1, '秒') : ''}
             </div>
           </section>
 
@@ -609,10 +628,10 @@ export class AppShell extends HTMLElement {
             <div><dt>Key</dt><dd data-summary-field="key">${pool ? `已选 ${this.taskDraft.keyIds.length} 个 Key` : key ? `${escapeHtml(key.alias)} · ${escapeHtml(key.value)}` : '—'}</dd></div>
             <div><dt>API 服务</dt><dd data-summary-field="base-url" title="${escapeHtml(key?.baseUrl ?? '')}">${pool ? '按成员分别连接' : escapeHtml(key?.baseUrl ?? '—')}</dd></div>
             <div><dt>模型</dt><dd data-summary-field="model">${escapeHtml(this.displayDraftModel())}</dd></div>
-            <div><dt>重试</dt><dd data-summary-field="attempts">${pool ? '持续重试' : `最多 ${this.taskDraft.maxAttempts} 次`}</dd></div>
+            <div><dt>重试</dt><dd data-summary-field="attempts">${pool || rotate ? '持续重试' : `最多 ${this.taskDraft.maxAttempts} 次`}</dd></div>
             <div><dt>并发</dt><dd data-summary-field="concurrency">${this.concurrencySummary()}</dd></div>
             <div><dt>间隔</dt><dd data-summary-field="interval">${this.taskDraft.intervalSeconds} 秒</dd></div>
-            <div><dt>自动保活</dt><dd data-summary-field="keepalive">${this.taskDraft.keepalive ? `${this.taskDraft.keepaliveMinSeconds}–${this.taskDraft.keepaliveMaxSeconds} 秒` : '关闭'}</dd></div>
+            <div><dt>自动保活</dt><dd data-summary-field="keepalive">${this.taskDraft.keepalive ? `${this.taskDraft.keepaliveMinSeconds}–${this.taskDraft.keepaliveMaxSeconds} 秒${rotate ? ` · ${this.taskDraft.recoverySeconds}s 换号` : ''}` : '关闭'}</dd></div>
           </dl>
           <div class="launch-guard"><span aria-hidden="true">${icon('shield')}</span><p><strong>客户端兼容请求</strong>支持 Codex Responses 与 Claude Code Messages。</p></div>
           <button class="button primary large full" type="submit" ${this.submittingTask ? 'disabled' : ''}>${this.submittingTask ? `${icon('spinner')} 正在鉴权…` : `${icon('play')} 启动任务`}</button>
@@ -659,6 +678,14 @@ export class AppShell extends HTMLElement {
     return keyId ? this.keyLabel(keyId) : `池内 ${task.pool?.members.length ?? 0} 个 Key`;
   }
 
+  private taskSessionLabel(task: Task): string {
+    if (task.pool) {
+      const active = task.pool.members.find(member => member.keyId === task.pool?.activeKeyId);
+      return active ? active.sessionId : '按池成员分别分配';
+    }
+    return task.sessionId;
+  }
+
   private taskCardMarkup(task: Task): string {
     const status = taskStatusMeta(task);
     const notification = notificationMeta(task);
@@ -673,11 +700,11 @@ export class AppShell extends HTMLElement {
         <div class="task-card-select"><input type="checkbox" data-action="select-task" data-task-id="${task.id}" aria-label="选择任务 ${escapeHtml(task.config.name)}" ${this.selectedTaskIds.has(task.id) ? 'checked' : ''} /></div>
         <button class="task-card-main" type="button" data-action="open-task" data-task-id="${task.id}" aria-label="查看 ${escapeHtml(task.config.name)} 详情">
           <span class="channel-logo ${task.config.channel === 'gpt' ? 'gpt-logo' : 'claude-logo'}">${task.config.channel === 'gpt' ? 'G' : 'C'}</span>
-          <span class="task-title"><strong>${escapeHtml(task.config.name)}</strong><small><span class="scheduler-label ${task.scheduler}">${task.pool ? '服务端 · Key 池' : task.scheduler === 'server' ? '服务端' : '浏览器'}</span> ${escapeHtml(task.config.model)}</small><small class="task-key">Key：${escapeHtml(this.taskKeyLabel(task))}</small></span>
+          <span class="task-title"><strong>${escapeHtml(task.config.name)}</strong><small><span class="scheduler-label ${task.scheduler}">${task.pool ? '服务端 · Key 池' : `${task.scheduler === 'server' ? '服务端' : '浏览器'}${task.rotation ? ' · 换会话' : ''}`}</span> ${escapeHtml(task.config.model)}</small><small class="task-key">Key：${escapeHtml(this.taskKeyLabel(task))}</small><small class="task-key task-session">会话：${escapeHtml(this.taskSessionLabel(task))}</small></span>
         </button>
         <div class="task-state"><span class="cell-label">状态</span><ar-status-pill label="${status.label}" tone="${status.tone}" dot></ar-status-pill><small>${escapeHtml(status.description)}</small></div>
-        <div class="task-progress-cell"><span class="cell-label">${task.pool ? `成员 ${task.pool.members.filter(m => !m.disabled).length} / ${task.pool.members.length} · 第 ${task.pool.races} 次竞争` : `探活 ${task.probeAttempts} / ${maxAttempts}`}</span><div class="attempt-line"><strong>${task.attemptsMade}</strong><span>次 · 成功 ${task.successes}</span></div>${maxAttempts ? `<div class="progress-track" role="progressbar" aria-label="探活进度" aria-valuemin="0" aria-valuemax="${maxAttempts}" aria-valuenow="${task.probeAttempts}"><span style="width:${progress}%"></span></div>` : ''}</div>
-        <div class="task-next"><span class="cell-label">${task.pool?.recoveryDeadline ? '全池重试倒计时' : '下次请求'}</span><strong data-countdown-task="${task.id}">—</strong><small>${task.status === 'requesting' ? '等待首事件' : task.lastError ? escapeHtml(task.lastError) : task.healthy && task.config.keepalive ? `保活 ${task.config.keepaliveMinSeconds}–${task.config.keepaliveMaxSeconds} 秒` : `探活 ${task.config.intervalSeconds} 秒`}</small></div>
+        <div class="task-progress-cell"><span class="cell-label">${task.pool ? `成员 ${task.pool.members.filter(m => !m.disabled).length} / ${task.pool.members.length} · 第 ${task.pool.races} 次竞争` : task.rotation ? `持续挤占 · 已换会话 ${task.rotation.rotations} 次` : `探活 ${task.probeAttempts} / ${maxAttempts}`}</span><div class="attempt-line"><strong>${task.attemptsMade}</strong><span>次 · 成功 ${task.successes}</span></div>${maxAttempts ? `<div class="progress-track" role="progressbar" aria-label="探活进度" aria-valuemin="0" aria-valuemax="${maxAttempts}" aria-valuenow="${task.probeAttempts}"><span style="width:${progress}%"></span></div>` : ''}</div>
+        <div class="task-next"><span class="cell-label">${task.pool?.recoveryDeadline ? '全池重试倒计时' : task.rotation?.recoveryDeadline ? '换会话倒计时' : '下次请求'}</span><strong data-countdown-task="${task.id}">—</strong><small>${task.status === 'requesting' ? '等待首事件' : task.lastError ? escapeHtml(task.lastError) : task.healthy && task.config.keepalive ? `保活 ${task.config.keepaliveMinSeconds}–${task.config.keepaliveMaxSeconds} 秒` : `探活 ${task.config.intervalSeconds} 秒`}</small></div>
         <div class="task-notification"><span class="cell-label">通知</span><ar-status-pill label="${notification.label}" tone="${notification.tone}"></ar-status-pill><small>${task.notificationAttempts ? `${task.notificationAttempts} 次投递` : '成功通知'}</small></div>
         <div class="task-actions">
           ${canPause ? `<button class="icon-button" type="button" data-action="pause-task" data-task-id="${task.id}" aria-label="暂停 ${escapeHtml(task.config.name)}">${icon('pause')}</button>` : ''}
@@ -733,7 +760,7 @@ export class AppShell extends HTMLElement {
 
   private notificationFields(config: NotificationSettings, provider = this.notificationProvider(config)): string {
     return `<div class="notification-fields">
-      <p class="field-help">选择推送方式，再填写对应参数；参数留空则关闭通知。发送任务名、模型、Key 尾号、尝试次数和耗时。</p>
+      <p class="field-help">选择推送方式，再填写对应参数；参数留空则关闭通知。发送任务名、模型、Key 尾号、当前会话 ID、尝试次数和耗时。</p>
       <label class="field"><span>推送方式</span><select name="notificationProvider">
         <option value="showdoc" ${provider === 'showdoc' ? 'selected' : ''}>ShowDoc 推送</option>
         <option value="serverchan" ${provider === 'serverchan' ? 'selected' : ''}>Server 酱</option>
@@ -825,9 +852,10 @@ export class AppShell extends HTMLElement {
               <div><span class="cell-label">总耗时</span><strong data-drawer-field="duration">${formatDuration((task.completedAt ?? Date.now()) - task.startedAt)}</strong></div>
             </div>
             <dl class="detail-grid">
-              <div><dt>调度端</dt><dd>${task.scheduler === 'server' ? '服务端后台' : '当前浏览器'}</dd></div>
-              <div><dt>会话 ID</dt><dd>${task.pool ? '按池成员分别使用' : escapeHtml(task.sessionId)}</dd></div>
+              <div><dt>调度端</dt><dd>${task.scheduler === 'server' ? '服务端后台' : '当前浏览器'}${task.rotation ? ' · 换会话保活' : ''}</dd></div>
               <div><dt>自动保活</dt><dd>${task.config.keepalive ? `${task.config.keepaliveMinSeconds}–${task.config.keepaliveMaxSeconds} 秒` : '关闭'}</dd></div>
+              <div><dt>会话 ID</dt><dd class="key-value" data-drawer-field="session-id">${escapeHtml(this.taskSessionLabel(task))}</dd></div>
+              ${task.rotation ? `<div><dt>换会话状态</dt><dd data-drawer-field="rotation-summary">恢复期 ${('recoverySeconds' in task.config ? task.config.recoverySeconds : undefined) ?? DEFAULT_RECOVERY_SECONDS} 秒 · 已换 ${task.rotation.rotations} 次</dd></div>` : ''}
               <div><dt>实际模型</dt><dd>${escapeHtml(task.config.model)}</dd></div>
               <div><dt>通道</dt><dd>${task.config.channel === 'gpt' ? 'GPT · /v1/responses' : 'Claude · /v1/messages?beta=true'}</dd></div>
               <div><dt>Key</dt><dd class="key-value">${'keyId' in task.config ? escapeHtml(this.keyLabel(task.config.keyId)) : `池任务 · ${task.pool?.members.length ?? 0} 个 Key`}</dd></div>              <div><dt>API 服务</dt><dd>${'baseUrl' in task.config ? escapeHtml(task.config.baseUrl) : '按池成员分别连接'}</dd></div>
@@ -858,6 +886,11 @@ export class AppShell extends HTMLElement {
     if (poolView && poolView.innerHTML !== poolMarkup) poolView.innerHTML = poolMarkup;
     this.updatePill(drawer, 'notification-status', notification.label, notification.tone);
     this.updateDrawerText(drawer, 'attempts', `${task.attemptsMade} / ${task.successes}`);
+    this.updateDrawerText(drawer, 'session-id', this.taskSessionLabel(task));
+    if (task.rotation) {
+      const seconds = ('recoverySeconds' in task.config ? task.config.recoverySeconds : undefined) ?? DEFAULT_RECOVERY_SECONDS;
+      this.updateDrawerText(drawer, 'rotation-summary', `恢复期 ${seconds} 秒 · 已换 ${task.rotation.rotations} 次`);
+    }
     this.updateDrawerText(
       drawer,
       'duration',
@@ -1000,7 +1033,9 @@ export class AppShell extends HTMLElement {
   private async submitTask(form: HTMLFormElement): Promise<void> {
     if (!this.validIntervals(form) || this.submittingTask) return;
     const data = new FormData(form);
-    const pool = data.get('taskKind') === 'pool';
+    const kind = String(data.get('taskKind')) as TaskKind;
+    const pool = kind === 'pool';
+    const rotate = kind === 'rotate';
     const scheduler = pool ? 'server' : String(data.get('scheduler')) as SchedulerChoice;
     const keyIds = pool ? data.getAll('poolKeyIds').map(String) : [String(data.get('keyId'))];
     if (pool && keyIds.length < 2) {
@@ -1023,8 +1058,24 @@ export class AppShell extends HTMLElement {
     const config: TaskConfig = {
       name: String(data.get('name')).trim(),
       channel,
-      ...(pool ? { keyIds, keepalive: true as const, recoverySeconds: Number(data.get('recoverySeconds')) } : { keyId, baseUrl: key.baseUrl, maxAttempts: Number(data.get('maxAttempts')), keepalive: data.get('keepalive') === 'on',
-        sessionId: String(data.get('sessionId') ?? '') }),
+      ...(pool
+        ? { keyIds, keepalive: true as const, recoverySeconds: Number(data.get('recoverySeconds')) }
+        : rotate
+          ? {
+              keyId,
+              baseUrl: key.baseUrl,
+              rotateSession: true as const,
+              keepalive: true as const,
+              recoverySeconds: Number(data.get('recoverySeconds')),
+              sessionId: String(data.get('sessionId') ?? ''),
+            }
+          : {
+              keyId,
+              baseUrl: key.baseUrl,
+              maxAttempts: Number(data.get('maxAttempts')),
+              keepalive: data.get('keepalive') === 'on',
+              sessionId: String(data.get('sessionId') ?? ''),
+            }),
       model,
       prompt: String(data.get('prompt')).trim(),
       intervalSeconds: Number(data.get('intervalSeconds')),
@@ -1049,7 +1100,7 @@ export class AppShell extends HTMLElement {
       const tasks = await this.store.createTask(config, scheduler);
       this.schedulerFilter = scheduler === 'both' ? 'all' : scheduler;
       this.taskDraft = this.makeDraft();
-      this.toast(pool ? `已启动 ${keyIds.length} 个 Key 的池任务` : `已启动 ${tasks.length} 个独立任务`, 'success');
+      this.toast(pool ? `已启动 ${keyIds.length} 个 Key 的池任务` : rotate ? `已启动 ${tasks.length} 个换会话保活任务` : `已启动 ${tasks.length} 个独立任务`, 'success');
       this.navigate('tasks');
       this.updateSchedulerBar();
     } finally {
@@ -1271,7 +1322,8 @@ export class AppShell extends HTMLElement {
     if (!target.closest('#task-form')) return;
     this.captureDraft();
     if (target.name === 'taskKind' || target.name === 'poolKeyIds') {
-      if (this.taskDraft.pool) { this.taskDraft.scheduler = 'server'; this.taskDraft.keepalive = true; }
+      if (this.taskDraft.kind === 'pool') { this.taskDraft.scheduler = 'server'; this.taskDraft.keepalive = true; }
+      else if (this.taskDraft.kind === 'rotate') { this.taskDraft.keepalive = true; }
       this.syncDraftModel(true);
       const value = target.value;
       this.renderView();
@@ -1297,7 +1349,7 @@ export class AppShell extends HTMLElement {
     if (target.name === 'keyQuery') {
       for (const row of this.querySelectorAll<HTMLElement>('[data-pool-key-search]')) row.hidden = !row.dataset.poolKeySearch!.includes(target.value.toLowerCase().trim());
     }
-    const summaryNames = new Set(['maxAttempts', 'intervalSeconds', 'concurrency', 'name', 'customModel', 'keepaliveMinSeconds', 'keepaliveMaxSeconds']);
+    const summaryNames = new Set(['maxAttempts', 'intervalSeconds', 'concurrency', 'name', 'customModel', 'keepaliveMinSeconds', 'keepaliveMaxSeconds', 'recoverySeconds']);
     if (summaryNames.has(target.name)) this.updateLaunchSummary();
   }
 
@@ -1344,8 +1396,10 @@ export class AppShell extends HTMLElement {
     const form = this.querySelector<HTMLFormElement>('#task-form');
     if (!form) return;
     const data = new FormData(form);
+    const rawKind = data.get('taskKind');
+    const kind: TaskKind = rawKind === 'pool' || rawKind === 'rotate' || rawKind === 'single' ? rawKind : this.taskDraft.kind;
     this.taskDraft = {
-      pool: data.get('taskKind') === 'pool',
+      kind,
       keyIds: form.querySelector('[name=poolKeyIds]') ? data.getAll('poolKeyIds').map(String) : this.taskDraft.keyIds,
       keyQuery: String(data.get('keyQuery') ?? this.taskDraft.keyQuery),
       keepalive: data.get('keepalive') === 'on',
@@ -1385,11 +1439,13 @@ export class AppShell extends HTMLElement {
     const concurrencyRow = panel.querySelector<HTMLElement>('[data-summary-field="concurrency"]');
     const intervalRow = panel.querySelector<HTMLElement>('[data-summary-field="interval"]');
     const keepaliveRow = panel.querySelector<HTMLElement>('[data-summary-field="keepalive"]');
+    const pool = this.taskDraft.kind === 'pool';
+    const rotate = this.taskDraft.kind === 'rotate';
     if (modelRow) modelRow.textContent = this.displayDraftModel();
-    if (retryRow) retryRow.textContent = this.taskDraft.pool ? '持续重试' : `最多 ${this.taskDraft.maxAttempts || 0} 次`;
+    if (retryRow) retryRow.textContent = pool || rotate ? '持续重试' : `最多 ${this.taskDraft.maxAttempts || 0} 次`;
     if (concurrencyRow) concurrencyRow.textContent = this.concurrencySummary();
     if (intervalRow) intervalRow.textContent = `${this.taskDraft.intervalSeconds || 0} 秒`;
-    if (keepaliveRow) keepaliveRow.textContent = this.taskDraft.keepalive ? `${this.taskDraft.keepaliveMinSeconds}–${this.taskDraft.keepaliveMaxSeconds} 秒` : '关闭';
+    if (keepaliveRow) keepaliveRow.textContent = this.taskDraft.keepalive ? `${this.taskDraft.keepaliveMinSeconds}–${this.taskDraft.keepaliveMaxSeconds} 秒${rotate ? ` · ${this.taskDraft.recoverySeconds}s 换号` : ''}` : '关闭';
   }
 
   private makeDraft(): TaskDraft {
@@ -1397,7 +1453,7 @@ export class AppShell extends HTMLElement {
     const channel: Channel = 'gpt';
     const models = readyKey ? modelsForChannel(readyKey.models, channel) : [];
     return {
-      pool: false, keyIds: [], keyQuery: '',
+      kind: 'single', keyIds: [], keyQuery: '',
       scheduler: this.schedulerFilter === 'all' ? this.taskDraft?.scheduler ?? 'browser' : this.schedulerFilter,
       notificationProvider: this.notificationProvider(this.store.settings),
       name: `GPT 队列探针 ${new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date())}`,
@@ -1428,7 +1484,7 @@ export class AppShell extends HTMLElement {
     const keyStillReady = this.store.keys.some(
       (key) => key.id === this.taskDraft?.keyId && key.authStatus === 'ready',
     );
-    if (force || !this.taskDraft || !this.taskDraft.pool && !keyStillReady) this.taskDraft = this.makeDraft();
+    if (force || !this.taskDraft || this.taskDraft.kind !== 'pool' && !keyStillReady) this.taskDraft = this.makeDraft();
     this.taskDraft.keyIds = this.taskDraft.keyIds.filter(id => this.store.keys.some(key => key.id === id));
     this.syncDraftModel(false);
   }
@@ -1551,7 +1607,7 @@ export class AppShell extends HTMLElement {
   private updateCountdowns(): void {
     for (const node of this.querySelectorAll<HTMLElement>('[data-countdown-task]')) {
       const task = this.store.engine.get(node.dataset.countdownTask ?? '');
-      const due = task?.pool?.recoveryDeadline ?? task?.nextAttemptAt;
+      const due = task?.pool?.recoveryDeadline ?? task?.rotation?.recoveryDeadline ?? task?.nextAttemptAt;
       const value = due ? countdownLabel(due) : '—';
       if (node.textContent !== value) node.textContent = value;
     }

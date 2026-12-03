@@ -77,6 +77,12 @@ healthy 保存最近轮次是否成功；attemptsMade 是累计实际请求数�
 
 服务端最多同时执行 8 个轮次（`MAX_SERVER_ROUNDS`），未返回的物理请求仍占用位置；超出时任务按先后排队，空出位置立即开始。最多保存 128 个任务。暂停、取消、删除中断已建立的连接，轮次版本阻止旧结果更改后续状态。浏览器端没有轮次上限。
 
+### 单 Key 换会话保活任务
+
+配置使用 `SessionRotateTaskConfig`（`rotateSession: true`，`keepalive` 固定为 `true`，不接受 `maxAttempts`，可选 `sessionId` 作为首次挤入会话，可选 `recoverySeconds` 默认 15 秒），浏览器与服务端共用 `LiveTaskEngine` 状态机。任务记录携带 `rotation: {phase, rotations, recoveryDeadline?, retryAfterAt?, notifiedSessionId?}`，阶段为 `squeezing / keeping / recovering`。
+
+保活请求失败或已确认成功的响应流异常中断时进入 `recovering`，以首次异常时刻锚定 `recoveryDeadline`（后续失败或 `retryNow` 不延长截止时间）；恢复截止计时器、轮次入口和流事件均优先检查截止点。到期中断旧连接、递增轮次版本、生成新 `sessionId` 并进入 `squeezing` 持续重试。同一会话短期恢复遵守 300 秒通知冷却；切换新 `sessionId` 后首次挤入立即入队通知，通知正文携带最新 `会话 ID`。服务端重启时，`keeping` 进入新的恢复验证期，`recovering` 沿用已保存的绝对截止时间。
+
 ### 服务端 Key 池
 
 池配置与普通任务配置明确区分：池传 `keyIds: string[]`，至少两个不同 Key；不接受 `keyId`、`baseUrl`、`maxAttempts` 或 `sessionId`，`keepalive` 固定为 `true`。其余模型、提示词、时间、每 Key 并发及通知字段共用验证。创建时按成员读取服务器 Key 的服务地址，每个成员生成独立会话；请求发出时按 Key ID 读取凭据。拒绝不同记录引用相同凭据或未通过鉴权的成员。
