@@ -72,6 +72,8 @@ Key、别名、服务地址和模型缓存统一保存在数据卷内 `notificat
 
 签到功能需要重新构建包含本次修改的镜像：Dockerfile 已安装 Chromium，设置 `ANYROUTER_CHROME_PATH=/usr/bin/chromium`，支持 amd64 / arm64。无需额外挂载浏览器配置或开放浏览器调试端口。浏览器进程最多同时运行两个，请为容器预留运行浏览器的内存；本地启动可安装 Chrome / Chromium / Edge 并按需设置同名环境变量。站点要求人机验证或二次验证时，页面会显示提示，需前往站点处理。
 
+Compose 保持只读根文件系统，`/tmp` 使用上限 256 MiB 的临时内存盘。镜像将 Chromium 配置与缓存分别放在 `/tmp/anyrouter-config`、`/tmp/anyrouter-cache`（`XDG_CONFIG_HOME` / `XDG_CACHE_HOME`），使 Crashpad 和浏览器能够以 `node` 用户启动。升级已有 Compose 部署时同步更新 `compose.yaml` 的 `/tmp` 大小；账号与签到日程仍持久化到 `/app/any/data`。
+
 在设置或新建任务的「成功通知」中先选择推送方式，再填写显示的参数；留空关闭通知：
 
 - **ShowDoc（默认）**：从 [ShowDoc 推送服务](https://push.showdoc.com.cn/)复制完整的 `https://push.showdoc.com.cn/server/api/push/<推送密钥>` URL。

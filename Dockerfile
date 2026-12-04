@@ -20,6 +20,8 @@ ENV NODE_ENV=production \
     ANYROUTER_PORT=8787 \
     ANYROUTER_DATA_DIR=/app/any/data \
     ANYROUTER_CHROME_PATH=/usr/bin/chromium \
+    XDG_CONFIG_HOME=/tmp/anyrouter-config \
+    XDG_CACHE_HOME=/tmp/anyrouter-cache \
     TZ=Asia/Shanghai
 USER node:node
 EXPOSE 8787

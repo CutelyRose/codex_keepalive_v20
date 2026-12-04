@@ -28,8 +28,23 @@ assert.equal((await fetch(origin + '/api/keys')).status, 401);
 await login();
 assert.equal((await request('/api/health')).ok, true);
 assert.equal(execFileSync('docker', ['compose', 'exec', '-T', 'anyrouter', 'id', '-u'], { encoding: 'utf8' }).trim(), '1000');
-execFileSync('docker', ['compose', 'exec', '-T', 'anyrouter', 'node', '--input-type=module', '-e',
-  "import { chromium } from 'playwright-core'; const browser = await chromium.launch({headless: true, executablePath: process.env.ANYROUTER_CHROME_PATH}); try { const page = await browser.newPage(); await page.setContent('<p>Chromium ready</p>'); if(await page.textContent('p') !== 'Chromium ready') process.exitCode = 1; } finally { await browser.close(); }"], { stdio: 'inherit' });
+function checkChromium() {
+  // Exercise both browser slots under the real read-only Compose filesystem.
+  execFileSync('docker', ['compose', 'exec', '-T', 'anyrouter', 'node', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { chromium } from 'playwright-core';
+    const results = await Promise.allSettled(Array.from({length: 2}, async () => {
+      const browser = await chromium.launch({headless: true, executablePath: process.env.ANYROUTER_CHROME_PATH});
+      try {
+        const page = await browser.newPage();
+        await page.setContent('<p>Chromium ready</p>');
+        assert.equal(await page.textContent('p'), 'Chromium ready');
+      } finally { await browser.close(); }
+    }));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+  `], { stdio: 'inherit' });
+}
+checkChromium();
 const account = await request('/api/accounts', { name: 'Container account', username: 'fixture@example.test', password: 'container-test-only', autoCheckin: false });
 assert.equal('password' in account, false);
 const key = await request('/api/keys', { alias: 'Container key', value: 'sk-container-test-only', baseUrl: 'http://127.0.0.1:1' });
@@ -51,6 +66,7 @@ for (let attempt = 0; attempt < 60; attempt++) {
   await delay(1000);
 }
 assert.equal(ready, true, 'Container did not recover after restart');
+checkChromium();
 assert.equal((await request('/api/auth/session')).authenticated, false);
 await login();
 assert.deepEqual((await request('/api/keys')).find(row => row.id === key.id), key);
