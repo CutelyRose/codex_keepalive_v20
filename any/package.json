@@ -12,10 +12,14 @@
     "prestart": "npm run build",
     "start": "node --use-env-proxy server.mjs",
     "pretest": "npm run build",
-    "test": "node --test tests/local.test.mjs tests/pool-engine.test.mjs tests/pool.test.mjs"
+    "test": "node --test tests/local.test.mjs tests/pool-engine.test.mjs tests/pool.test.mjs tests/checkin.test.mjs",
+    "test:checkin-browser": "node tests/checkin-browser.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.2"
   }
 }

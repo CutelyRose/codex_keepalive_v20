@@ -68,6 +68,10 @@ curl -fsS http://127.0.0.1:8787/api/health
 
 Key、别名、服务地址和模型缓存统一保存在数据卷内 `notifications.sqlite` 的 `api_keys` 表。管理界面按原文显示 Key，仅登录后可见；任务记录本身只保存 Key ID。原浏览器 Key 在首次进入工作区时迁入服务器，保留原 ID；全部写入成功后才清除本地副本，失败可重试。更换设备后登录同一站点，进入 Key 管理即可读取服务器列表。
 
+「账号签到」使用用户名／邮箱和密码，账号与签到日程保存在同一数据库的 `checkin_accounts` 表。默认添加后立即签到，以后每天北京时间 08:00 自动执行；可以手动刷新余额，关闭网页后自动签到继续。密码不通过查询接口返回，数据库和备份包含凭据。
+
+签到功能需要重新构建包含本次修改的镜像：Dockerfile 已安装 Chromium，设置 `ANYROUTER_CHROME_PATH=/usr/bin/chromium`，支持 amd64 / arm64。无需额外挂载浏览器配置或开放浏览器调试端口。浏览器进程最多同时运行两个，请为容器预留运行浏览器的内存；本地启动可安装 Chrome / Chromium / Edge 并按需设置同名环境变量。站点要求人机验证或二次验证时，页面会显示提示，需前往站点处理。
+
 在设置或新建任务的「成功通知」中先选择推送方式，再填写显示的参数；留空关闭通知：
 
 - **ShowDoc（默认）**：从 [ShowDoc 推送服务](https://push.showdoc.com.cn/)复制完整的 `https://push.showdoc.com.cn/server/api/push/<推送密钥>` URL。

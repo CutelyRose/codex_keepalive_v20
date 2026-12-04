@@ -32,7 +32,7 @@ import {
   modelsForChannel,
 } from '../core/utils';
 
-type Page = 'overview' | 'keys' | 'create' | 'tasks' | 'settings';
+type Page = 'overview' | 'keys' | 'accounts' | 'create' | 'tasks' | 'settings';
 type TaskKind = 'single' | 'rotate' | 'pool';
 type NotificationProvider = 'showdoc' | 'serverchan' | 'telegram';
 
@@ -70,6 +70,11 @@ const PAGE_META: Record<Page, { eyebrow: string; title: string; subtitle: string
     eyebrow: '访问凭据',
     title: 'Key 管理',
     subtitle: '管理 API Key、服务地址、鉴权状态与模型列表。',
+  },
+  accounts: {
+    eyebrow: '账号与额度',
+    title: '账号签到',
+    subtitle: '管理 AnyRouter 登录账号、每日签到和实时余额查询。',
   },
   create: {
     eyebrow: '任务编排',
@@ -163,6 +168,7 @@ function taskStatusMeta(task: Task): { label: string; tone: string; description:
 const NAV_ITEMS: Array<{ page: Page; label: string; icon: string }> = [
   { page: 'overview', label: '概览', icon: 'overview' },
   { page: 'keys', label: 'Key 管理', icon: 'key' },
+  { page: 'accounts', label: '账号签到', icon: 'check' },
   { page: 'create', label: '新建任务', icon: 'plus' },
   { page: 'tasks', label: '任务中心', icon: 'tasks' },
   { page: 'settings', label: '设置', icon: 'settings' },
@@ -367,6 +373,8 @@ export class AppShell extends HTMLElement {
   private renderView(): void {
     const root = this.querySelector<HTMLElement>('#view-root');
     if (!root) return;
+    const schedulerBar = this.querySelector<HTMLElement>('#scheduler-bar');
+    if (schedulerBar) schedulerBar.hidden = this.page === 'accounts';
     const taskList = root.querySelector<HTMLElement>('.task-list');
     if (this.page === 'tasks' && taskList && this.visibleTasks().length) {
       this.updateTaskList(taskList);
@@ -413,6 +421,8 @@ export class AppShell extends HTMLElement {
         return this.overviewMarkup();
       case 'keys':
         return this.keysMarkup();
+      case 'accounts':
+        return '<ar-accounts-page></ar-accounts-page>';
       case 'create':
         return this.createMarkup();
       case 'tasks':

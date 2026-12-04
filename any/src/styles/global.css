@@ -64,3 +64,21 @@
 .detail-grid dd.key-value{grid-column:1/-1;overflow:visible;white-space:normal;word-break:break-all;font-weight:500}
 .pool-member code.key-value,.pool-key-option code.key-value{display:block;margin-top:6px;color:var(--muted);font-size:11px;word-break:break-all}
 .launch-summary dd[data-summary-field=key]{white-space:normal;word-break:break-all}
+/* Account check-in shares the console's theme tokens. */
+ar-accounts-page{display:block;min-width:0}
+.account-toolbar,.account-card-head{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.account-toolbar{margin:20px 0 8px}.account-actions{display:flex;gap:8px;flex-wrap:wrap}.account-actions .button{min-height:44px}
+.account-feedback:empty,.account-form-error:empty{display:none}.account-feedback{color:var(--muted);font-size:13px;line-height:1.6}
+.account-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px}
+.account-card{padding:22px;min-width:0}.account-card-head{align-items:flex-start}.account-card-head>div{min-width:0;flex:1}
+.account-card h2{margin:0 0 6px;font-size:18px;overflow-wrap:anywhere}.account-card-head p{margin:0 0 5px;color:var(--muted);overflow-wrap:anywhere}.account-card-head a{font-size:12px;color:var(--blue);overflow-wrap:anywhere}
+.account-balance{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:24px 0 8px}.account-balance dt,.account-details dt{font-size:12px;color:var(--muted)}
+.account-balance dd{margin:6px 0 0;font-size:25px;font-weight:700;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.account-balance>div+div dd{font-size:20px;color:var(--muted)}
+.account-balance-time{font-size:12px;color:var(--muted);line-height:1.6}.account-details{margin:18px 0;padding-top:14px;border-top:1px solid var(--line);display:grid;gap:12px}
+.account-details>div{display:grid;grid-template-columns:72px minmax(0,1fr);gap:10px}.account-details dd{margin:0;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.account-details small,.account-result small{display:block;margin-top:4px;font-size:12px;color:var(--muted)}
+.account-result{padding:12px;background:var(--surface-soft);border-radius:8px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+.account-result-error,.account-form-error{color:var(--red)}.account-form-error{margin:0;font-size:13px;line-height:1.5}
+.account-empty{grid-column:1/-1;padding:40px 20px;text-align:center}.account-empty p{color:var(--muted);line-height:1.6}
+.account-dialog{max-height:calc(100svh - 32px);overflow-y:auto}.account-dialog .check-label{min-height:44px}.account-dialog .field input{min-height:44px}
+@media(max-width:600px){.account-card{padding:16px}.account-toolbar>.account-actions{width:100%}.account-actions .button{flex:1 1 auto}.account-balance dd{font-size:23px}.account-card-head ar-status-pill{flex-shrink:0}}

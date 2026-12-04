@@ -4,6 +4,7 @@ import { serverRequest } from './core/api-client';
 import { loadServerKeys } from './core/store';
 import './components/status-pill';
 import './components/metric-card';
+import './components/accounts-page';
 import { AppShell, icon } from './components/app-shell';
 import { createLoginScreen } from './components/login-screen';
 

@@ -7,14 +7,19 @@ COPY any/src ./src
 RUN npm run check && npm run build
 
 FROM node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium \
+    && rm -rf /var/lib/apt/lists/*
 RUN install -d -o node -g node -m 0700 /app/any/data
 WORKDIR /app/any
+COPY any/package.json any/package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
 COPY --from=build /build/any/dist ./dist
-COPY any/server.mjs ./
+COPY any/server.mjs any/checkin-service.mjs any/checkin-browser.mjs ./
 ENV NODE_ENV=production \
     ANYROUTER_HOST=0.0.0.0 \
     ANYROUTER_PORT=8787 \
     ANYROUTER_DATA_DIR=/app/any/data \
+    ANYROUTER_CHROME_PATH=/usr/bin/chromium \
     TZ=Asia/Shanghai
 USER node:node
 EXPOSE 8787

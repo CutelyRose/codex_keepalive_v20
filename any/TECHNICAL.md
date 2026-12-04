@@ -33,10 +33,34 @@ AppStore 合并两端任务。ID 与 scheduler 标识执行者，操作路由到
 | src/live/server-task-client.ts | 浏览器访问服务端任务接口和状态同步 |
 | src/live/request-builders.ts | 共用 GPT / Claude 请求构造 |
 | server.mjs | 登录会话、Key 与任务持久化、静态文件、服务端任务接口和通知队列 |
+| src/components/accounts-page.ts | 账号表单、手动调度、余额与执行状态轮询 |
+| checkin-service.mjs | 签到账号持久化、北京时间日程、排队、重启补跑 |
+| checkin-browser.mjs | 独立浏览器会话登录、签到和余额查询 |
 
 服务端普通任务直接运行 `LiveTaskEngine`，与浏览器端是同一份代码；`ServerTaskEngine` 只增加服务端特有的恢复、限流和 Key 池。
 
 构建时将验证、URL 规范化、鉴权和 `ServerTaskEngine` 输出至 `dist/server-core.mjs`，由 `server.mjs` 加载。两端每次请求都用同一份构造函数生成 GPT / Claude 请求体和工具定义。
+
+## 账号签到接口与执行
+
+账号接口复用站点登录、Host / Origin 检查，返回对象省略密码，以 `hasPassword` 表示是否保存。所有密码操作只发生在服务端；账号不会写入浏览器存储。数据位于同一 SQLite 的 `checkin_accounts(id, payload)` 表，不与模型任务共用调度名额。
+
+| 接口 | 输入 / 结果 |
+| --- | --- |
+| `GET /api/accounts` | 账号列表、最近签到、余额快照、最近操作及下次自动时间 |
+| `POST /api/accounts` | `name`、`username`、`password`、`baseUrl`（默认 `https://anyrouter.top`）、`autoCheckin`（默认 true）、`checkinTime`（默认 `08:00`）；返回 201，开启自动签到时立即入队 |
+| `PATCH /api/accounts/:id` | 修改上述配置；密码空字符串或省略保留原值。重复站点与用户名拒绝保存 |
+| `DELETE /api/accounts/:id` | 删除账号与保存的凭据；执行或排队期间返回 409 |
+| `POST /api/accounts/:id/checkin` | JSON `{}`；签到并刷新余额，立即返回 202，通过列表查看结果 |
+| `POST /api/accounts/:id/balance` | JSON `{}`；仅读取余额，立即返回 202，不修改签到状态或日程 |
+
+`lastRun.status` 为 `queued / running / success / error / verification / partial`，`trigger` 为 `auto / manual`。`lastCheckin` 单独保留签到结果。`balance` 包含原始 `quota`、可选 `usedQuota`、USD `balance` / `used` 及成功读取时的 `at`；查询失败不修改该快照。
+
+自动任务按 UTC+8 每日运行；新建或重新启用时立即执行。成功的当天不再定时重复签到，失败安排下一个每日时点。到期时间与配置持久化，启动时补跑到期任务；关闭自动签到仍允许手动调度。队列最多并行两个浏览器，每个账号只能排队或执行一个操作，3 分钟总时限中断该会话。
+
+浏览器由 `playwright-core` 驱动系统 Chrome / Chromium / Edge。通过 `/sign-in` 的站点表单登录，监听 `/api/user/login` 响应，使用返回的临时 token、用户 ID 与浏览器 Cookie 在同源执行 `GET /api/user/checkin?month=YYYY-MM`、必要的 `POST /api/user/checkin` 和 `GET /api/user/self`。`success` 为明确布尔值时优先使用；仅其缺失时允许签到响应数字 `ret: 1` 或 `code: 0` 确认成功。令牌在会话结束时尝试通过 `/api/user/auth/logout` 撤销，所有路径最终关闭浏览器。
+
+表单与业务请求限定配置的站点 Origin，API fetch 拒绝重定向。错误文案不直接回显站点响应或浏览器异常，以免包含密码或令牌。人机验证、二次验证与站点安全策略拦截会直接停止本次操作。实现参考 [new_checkin](https://github.com/githubliangliang/new_checkin) 的 AnyRouter 流程；不包含第三方站点适配。
 
 ## 请求与调度
 

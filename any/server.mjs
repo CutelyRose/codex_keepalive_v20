@@ -6,6 +6,7 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { CheckinService } from './checkin-service.mjs';
 import { ServerTaskEngine, AnyRouterGateway, NotificationReadError, validatePoolTaskConfig, normalizeApiBaseUrl, notificationConfigured,
   validateNotificationSettings, serverchanEndpoint } from './dist/server-core.mjs';
 
@@ -153,6 +154,7 @@ export async function startServer({
   port = 8787, dbPath = join(ROOT, 'data', 'notifications.sqlite'),
   host = '127.0.0.1', origin = '', password = '',
   now = Date.now, telegramBaseUrl = 'https://api.telegram.org', serverchanBaseUrl, showdocBaseUrl,
+  accountRunner,
 } = {}) {
   if (origin) {
     const url = new URL(origin);
@@ -175,6 +177,7 @@ export async function startServer({
   process.umask(0o077);
   await mkdir(dirname(resolve(dbPath)), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(dbPath);
+  const accounts = new CheckinService(db, { now, runner: accountRunner });
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -385,6 +388,20 @@ export async function startServer({
       reply(response, 200, { authenticated: false }); return;
     }
     if (path.startsWith('/api/') && !authenticated) throw problem(401, '请先登录');
+    if (path === '/api/accounts') {
+      if (request.method === 'GET') { reply(response, 200, accounts.list()); return; }
+      if (request.method === 'POST') { reply(response, 201, accounts.add(await jsonBody(request))); return; }
+    }
+    const accountPath = path.match(/^\/api\/accounts\/(account_[a-f0-9-]{36})(?:\/(checkin|balance))?$/);
+    if (accountPath) {
+      const [, id, action] = accountPath;
+      if (request.method === 'PATCH' && !action) { reply(response, 200, accounts.update(id, await jsonBody(request))); return; }
+      if (request.method === 'DELETE' && !action) { reply(response, 200, accounts.remove(id)); return; }
+      if (request.method === 'POST' && action) {
+        await jsonBody(request);
+        reply(response, 202, accounts.run(id, action)); return;
+      }
+    }
     if (path === '/api/keys') {
       if (request.method === 'GET') {
         reply(response, 200, db.prepare('SELECT payload FROM api_keys ORDER BY rowid DESC').all().map(row => JSON.parse(row.payload))); return;
@@ -509,14 +526,18 @@ export async function startServer({
     await new Promise((accept, reject) => {
       server.once('error', reject); server.listen(port, host, accept);
     });
-  } catch (error) { engine.dispose(); clearTimeout(saveTimer); db.close(); throw error; }
+  } catch (error) { engine.dispose(); clearTimeout(saveTimer); await accounts.close(); db.close(); throw error; }
   const boundAddress = server.address().address;
   const localHost = boundAddress === '0.0.0.0' ? '127.0.0.1' : boundAddress === '::' ? '[::1]' :
     boundAddress.includes(':') ? `[${boundAddress}]` : boundAddress;
-  timer = setInterval(() => void tick(), 1000);
+  timer = setInterval(() => {
+    void tick();
+    try { accounts.tick(); } catch { console.error('Failed to schedule accounts; check the local database.'); }
+  }, 1000);
+  accounts.tick();
   void tick();
   return {
-    server, url: `http://${localHost}:${server.address().port}`, tick,
+    server, url: `http://${localHost}:${server.address().port}`, tick, accounts,
     async close() {
       if (closing) return;
       closing = true; clearInterval(timer);
@@ -525,6 +546,7 @@ export async function startServer({
       const work = [...deliveries.values()];
       for (const active of work) active.controller.abort();
       server.closeAllConnections();
+      await accounts.close();
       await Promise.allSettled(work.map(active => active.promise));
       await new Promise(resolveClose => server.close(resolveClose));
       db.close();

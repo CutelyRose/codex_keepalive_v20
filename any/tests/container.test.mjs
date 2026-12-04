@@ -28,6 +28,10 @@ assert.equal((await fetch(origin + '/api/keys')).status, 401);
 await login();
 assert.equal((await request('/api/health')).ok, true);
 assert.equal(execFileSync('docker', ['compose', 'exec', '-T', 'anyrouter', 'id', '-u'], { encoding: 'utf8' }).trim(), '1000');
+execFileSync('docker', ['compose', 'exec', '-T', 'anyrouter', 'node', '--input-type=module', '-e',
+  "import { chromium } from 'playwright-core'; const browser = await chromium.launch({headless: true, executablePath: process.env.ANYROUTER_CHROME_PATH}); try { const page = await browser.newPage(); await page.setContent('<p>Chromium ready</p>'); if(await page.textContent('p') !== 'Chromium ready') process.exitCode = 1; } finally { await browser.close(); }"], { stdio: 'inherit' });
+const account = await request('/api/accounts', { name: 'Container account', username: 'fixture@example.test', password: 'container-test-only', autoCheckin: false });
+assert.equal('password' in account, false);
 const key = await request('/api/keys', { alias: 'Container key', value: 'sk-container-test-only', baseUrl: 'http://127.0.0.1:1' });
 const task = await request('/api/tasks', {
   config: { name: 'Container persistence check', channel: 'gpt', keyId: key.id, baseUrl: 'http://127.0.0.1:1',
@@ -50,9 +54,10 @@ assert.equal(ready, true, 'Container did not recover after restart');
 assert.equal((await request('/api/auth/session')).authenticated, false);
 await login();
 assert.deepEqual((await request('/api/keys')).find(row => row.id === key.id), key);
+assert.deepEqual((await request('/api/accounts')).find(row => row.id === account.id), account);
 const restored = (await request('/api/tasks')).find(row => row.id === task.id);
 assert.equal(restored.sessionId, saved.sessionId);
 assert.equal(restored.status, saved.status);
 await request('/api/auth/logout', {});
 assert.equal((await request('/api/auth/session')).authenticated, false);
-console.log('Container checks passed: login/logout, server keys, non-root user, SQLite persistence, restart.');
+console.log('Container checks passed: login/logout, server keys, account persistence, Chromium launch, non-root user, SQLite persistence, restart.');
